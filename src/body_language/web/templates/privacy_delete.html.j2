@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ theme_name | default('future-medicine') }}" data-color-mode="{{ color_scheme_mode | default('device') }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Delete data — Body Language</title>
+  <link rel="preload" href="/static/css/themes.css?v={{ app_version | default('0.5.0') }}" as="style">
+  <link rel="stylesheet" href="/static/css/themes.css?v={{ app_version | default('0.5.0') }}">
+</head>
+<body class="login-shell privacy-shell">
+  <main class="login-card privacy-card">
+    <p class="login-kicker">BlueLabs LLC</p>
+    <h1>Delete Body Language data</h1>
+    <p class="login-copy">This page is for people who use the Body Language Android app, Wear OS companion, or the HUD at <a href="https://bodylanguage.blue-labs.org">bodylanguage.blue-labs.org</a>.</p>
+
+    <h2>How to request deletion</h2>
+    <ol>
+      <li>Email <a href="mailto:admin@blue-labs.org?subject=Body%20Language%20data%20deletion">admin@blue-labs.org</a> from the Google account tied to your Body Language profile.</li>
+      <li>Use the subject line <strong>Body Language data deletion</strong>.</li>
+      <li>Say whether you want your whole profile removed, or only the health readings uploaded by the Android or Wear app.</li>
+    </ol>
+    <p>BlueLabs LLC will confirm the request and delete the matching records. You do not need to keep the Android app installed to make this request.</p>
+
+    <h2>What is deleted</h2>
+    <ul>
+      <li>Heart rate, oxygen saturation, steps, skin temperature, blood glucose, and blood pressure readings stored for your profile</li>
+      <li>Phone ingest tokens issued for your devices</li>
+      <li>Google account identifier, email address, display name, and avatar stored for HUD sign-in, if you ask for the whole profile to be removed</li>
+      <li>Encrypted Dexcom Share credentials in the Body Language vault, if you saved them</li>
+      <li>Profile sharing invitations you created</li>
+    </ul>
+
+    <h2>What may be kept</h2>
+    <p>Server access logs used for security and operations may remain for up to 90 days. Health Connect records that stay on your phone, watch, or other health apps are controlled by those apps; uninstalling Body Language does not delete them.</p>
+
+    <h2>Retention until you ask</h2>
+    <p>Body Language keeps uploaded readings until an operator deletes them or you request deletion. There is no automatic expiry of profile telemetry.</p>
+
+    <p class="login-copy"><a href="/privacy">Privacy policy</a> · <a href="/login">Back to sign in</a></p>
+  </main>
+</body>
+</html>

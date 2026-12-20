@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ theme_name | default('future-medicine') }}" data-color-mode="{{ color_scheme_mode | default('device') }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Body Language</title>
+  <link rel="preload" href="/static/css/themes.css?v={{ app_version | default('0.5.0') }}" as="style">
+  <link rel="modulepreload" href="/static/js/activity_indicator.js">
+  <link rel="modulepreload" href="/static/js/bus.js">
+  <link rel="modulepreload" href="/static/js/offline_queue.js">
+  <link rel="stylesheet" href="/static/css/themes.css?v={{ app_version | default('0.5.0') }}">
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.172.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.172.0/examples/jsm/",
+      "/static/js/glucose_chart.js": "/static/js/glucose_chart.js?v={{ app_version | default('0.5.0') }}",
+      "/static/js/range_chart.js": "/static/js/range_chart.js?v={{ app_version | default('0.5.0') }}"
+    }
+  }
+  </script>
+</head>
+<body class="hud-shell" data-app-version="{{ app_version | default('0.5.0') }}" data-view-profile-id="{{ view_profile_id | default('') }}">
+  <!-- Unified Structural Header -->
+  <header class="hud-header">
+    <div class="brand-cluster">
+      <div class="brand-title-stack">
+        <span class="brand-title">Body Language</span>
+        <small class="brand-version" data-telemetry-id="app-version">v{{ app_version | default('0.5.0') }}</small>
+      </div>
+      <!-- Always-present rAF Undulating Horizontal Tri-Dot Activity Indicator -->
+      <div id="global-tri-dot" class="tri-dot-activity" role="status" aria-live="polite" aria-label="Processing activity" hidden>
+        <span class="dot"></span>
+        <span class="dot"></span>
+        <span class="dot"></span>
+      </div>
+    </div>
+
+    <div class="header-right-cluster">
+      <label class="profile-view-selector">
+        Viewing
+        <select id="profile-view-select" aria-label="Whose data to show">
+          {% for profile in view_profiles | default([]) %}
+          <option value="{{ profile.id }}" {% if profile.id == view_profile_id %}selected{% endif %}>{{ profile.label }}</option>
+          {% else %}
+          <option value="{{ view_profile_id | default('') }}" selected>Mine</option>
+          {% endfor %}
+        </select>
+      </label>
+
+      <!-- Google Docs-style Live Presence Strip -->
+      <div class="presence-strip" data-telemetry-id="presence-avatar-strip" aria-label="Active profile viewers"></div>
+
+      <!-- User Profile Avatar + Key Expiration Alert Badge + Vertical Tri-Dot Kebab -->
+      <div class="profile-avatar-wrapper">
+        <span class="presence-avatar" title="{{ user_display_name | default('Operator') }}">
+          {% if user_avatar_url %}
+          <img src="{{ user_avatar_url }}" alt="" referrerpolicy="no-referrer">
+          {% else %}
+          {{ (user_display_name | default('BL'))[:2] | upper }}
+          {% endif %}
+        </span>
+        <span class="expiry-badge" data-telemetry-id="avatar-key-badge" {% if not expiring_keys_count %}hidden{% endif %}>
+          {{ expiring_keys_count | default(0) }}
+        </span>
+        <div class="kebab-menu-wrap">
+          <button type="button" class="kebab-trigger" id="account-menu-trigger" aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu" aria-label="Open account menu">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <circle cx="12" cy="5" r="2.2"/>
+              <circle cx="12" cy="12" r="2.2"/>
+              <circle cx="12" cy="19" r="2.2"/>
+            </svg>
+          </button>
+          <div id="account-menu" class="kebab-menu" role="menu" hidden>
+            <button type="button" role="menuitem" data-overlay-target="modal-account">Account</button>
+            <button type="button" role="menuitem" data-overlay-target="modal-settings">Settings</button>
+            <button type="button" role="menuitem" data-overlay-target="modal-security">Security</button>
+            <button type="button" role="menuitem" data-overlay-target="modal-sharing">Sharing</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- Unified Structural Workspace (Nav + Main) -->
+  <div class="hud-workspace">
+    <nav class="hud-nav" aria-label="Primary telemetry navigation">
+      <a href="/" class="nav-item" {% if nav_current | default('hud') == 'hud' %}aria-current="page"{% endif %}>Biometric HUD</a>
+      <a href="/setup" class="nav-item" {% if nav_current | default('hud') == 'setup' %}aria-current="page"{% endif %}>Hook up devices</a>
+      <a href="#weigh-overlay" class="nav-item" data-overlay-target="modal-weigh-in">Weigh myself</a>
+      <a href="#meal-overlay" class="nav-item" data-overlay-target="modal-meal-logger">AI Meal Logger</a>
+      <a href="#geofence-overlay" class="nav-item" data-overlay-target="modal-geofence-editor">Geofences & Posture</a>
+      <a href="#scale-overlay" class="nav-item" data-overlay-target="modal-scale-formulas">Scale BIA Formulas</a>
+      <a href="#tunables-overlay" class="nav-item" data-overlay-target="modal-tunables">Runtime Tunables</a>
+    </nav>
+
+    <main class="hud-main">
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+
+  <!-- Unified Structural Footer -->
+  <footer class="hud-footer">
+    <div>
+      Stream: <strong data-telemetry-id="ws-connection-state">CONNECTING</strong> |
+      Offline Write Queue: <strong data-telemetry-id="offline-queue-count">0</strong>
+    </div>
+    <div>Blue Labs Telemetry Engine <span data-telemetry-id="footer-app-version">v{{ app_version | default('0.5.0') }}</span> (UTC Storage // Local Edge Display)</div>
+  </footer>
+
+  <dialog id="modal-account" class="hud-overlay">
+    <div class="overlay-header">
+      <h3>Account</h3>
+      <button type="button" class="kebab-trigger" data-close-overlay>×</button>
+    </div>
+    <p class="account-identity">
+      <strong>{{ user_display_name | default('Operator') }}</strong>
+      {% if user_email %}<br><span>{{ user_email }}</span>{% endif %}
+    </p>
+    <form id="profile-account-form">
+      <p style="margin-bottom: 0.75rem;">
+        <label>Biological Sex:
+          <select name="biological_sex" id="profile-sex-selector">
+            <option value="male" {% if (user_biological_sex | default('male')) == 'male' %}selected{% endif %}>Male</option>
+            <option value="female" {% if (user_biological_sex | default('male')) == 'female' %}selected{% endif %}>Female</option>
+          </select>
+        </label>
+        <label style="margin-left: 0.75rem;">Height (cm):
+          <input type="number" name="height_cm" id="profile-height-input" min="60" max="250" step="0.5" value="{{ user_height_cm | default(180.0) }}" style="width: 5.5rem;">
+        </label>
+      </p>
+      <p style="margin-bottom: 0.75rem;">
+        <label>Birthday:
+          <input type="date" name="birth_date" id="profile-birth-date" autocomplete="bday" required value="{{ user_birth_date | default('1980-01-01') }}">
+        </label>
+      </p>
+      <p style="margin-bottom: 0.75rem;">
+        <label>Glycemic status:
+          <select name="glycemic_status" id="profile-glycemic-status">
+            <option value="normal" {% if (user_glycemic_status | default('normal')) == 'normal' %}selected{% endif %}>Normal</option>
+            <option value="prediabetes" {% if (user_glycemic_status | default('normal')) == 'prediabetes' %}selected{% endif %}>Pre-diabetes</option>
+            <option value="diabetic" {% if (user_glycemic_status | default('normal')) == 'diabetic' %}selected{% endif %}>Diabetic</option>
+          </select>
+        </label>
+      </p>
+      <button type="submit" class="kebab-trigger" style="border: 1px solid var(--accent-primary);">Save Account</button>
+    </form>
+    <p style="margin-top: 1rem;">
+      <a href="/logout">Sign out</a>
+    </p>
+  </dialog>
+
+  <dialog id="modal-settings" class="hud-overlay">
+    <div class="overlay-header">
+      <h3>Settings</h3>
+      <button type="button" class="kebab-trigger" data-close-overlay>×</button>
+    </div>
+    <form id="profile-preferences-form">
+      <p style="margin-bottom: 0.75rem;">
+        <label>Theme:
+          <select name="theme_name" id="theme-selector">
+            <option value="future-medicine">Futuristic Sci-Fi Medicine</option>
+            <option value="black-cat">Black Cat</option>
+            <option value="forestry">Forestry</option>
+          </select>
+        </label>
+      </p>
+      <p style="margin-bottom: 0.75rem;">
+        <label>Color Mode:
+          <select name="color_scheme_mode" id="color-mode-selector">
+            <option value="device">Device-Driven</option>
+            <option value="dark">Dark</option>
+            <option value="light">Light</option>
+          </select>
+        </label>
+      </p>
+      <p style="margin-bottom: 0.75rem;">
+        <label>Glucose Unit:
+          <select name="unit_glucose">
+            <option value="mg/dL">mg/dL</option>
+            <option value="mmol/L">mmol/L</option>
+          </select>
+        </label>
+        <label style="margin-left: 0.75rem;">Weight Unit:
+          <select name="unit_weight">
+            <option value="lbs">lbs</option>
+            <option value="kg">kg</option>
+          </select>
+        </label>
+      </p>
+      <button type="submit" class="kebab-trigger" style="border: 1px solid var(--accent-primary);">Save Settings</button>
+    </form>
+  </dialog>
+
+  <dialog id="modal-security" class="hud-overlay">
+    <div class="overlay-header">
+      <h3>Security</h3>
+      <button type="button" class="kebab-trigger" data-close-overlay>×</button>
+    </div>
+    <h4>Upcoming Key & Token Renewals</h4>
+    <ul data-telemetry-id="avatar-key-list" style="margin: 0.5rem 0 1rem 1.2rem; font-size: 0.88rem;"></ul>
+    <section class="device-panel" aria-labelledby="device-heading">
+      <h4 id="device-heading">My devices and APIs</h4>
+      <p class="pat-help">These stay on your profile. Dexcom Share, watch, scale, and the phone ingest token are yours, not global server settings. <a href="/setup">How to hook up devices</a></p>
+      <form id="device-settings-form">
+        <p>
+          <label>Timezone
+            <input type="text" id="device-timezone" maxlength="64" value="America/New_York">
+          </label>
+        </p>
+        <p>
+          <label><input type="checkbox" id="device-dexcom-enabled" checked> Poll my Dexcom Share account</label>
+        </p>
+        <p>
+          <label>Dexcom region
+            <select id="device-dexcom-region">
+              <option value="us">United States</option>
+              <option value="ous">Outside US</option>
+              <option value="jp">Japan</option>
+            </select>
+          </label>
+        </p>
+        <p>
+          <label>Dexcom Share username
+            <input type="text" id="device-dexcom-username" maxlength="255" autocomplete="username" placeholder="Leave blank to keep the saved username">
+          </label>
+        </p>
+        <p>
+          <label>Dexcom Share password
+            <input type="password" id="device-dexcom-password" maxlength="255" autocomplete="new-password" placeholder="Leave blank to keep the saved password">
+          </label>
+        </p>
+        <p class="pat-help" id="device-dexcom-status">Dexcom credentials: not set</p>
+        <p>
+          <label>Galaxy Watch Bluetooth address
+            <input type="text" id="device-watch-mac" maxlength="32" placeholder="Optional, AA:BB:CC:DD:EE:FF">
+          </label>
+        </p>
+        <p>
+          <label>Scale Bluetooth address
+            <input type="text" id="device-scale-mac" maxlength="32" placeholder="Optional, AA:BB:CC:DD:EE:FF">
+          </label>
+        </p>
+        <button type="submit" class="kebab-trigger" style="border: 1px solid var(--accent-primary);">Save my devices</button>
+      </form>
+      <p id="device-settings-status" class="pat-status" hidden></p>
+      <div class="pat-create-row" style="margin-top: 0.85rem;">
+        <button type="button" id="device-ingest-token-btn" class="kebab-trigger" style="border: 1px solid var(--accent-primary);">Generate phone ingest token</button>
+      </div>
+      <div id="device-ingest-secret-box" class="pat-secret-box" hidden>
+        <p>Copy this token into the Body Language phone app. It is shown once.</p>
+        <code id="device-ingest-secret-value"></code>
+      </div>
+    </section>
+    <section class="pat-panel" aria-labelledby="pat-heading">
+      <h4 id="pat-heading">Personal Access Tokens</h4>
+      <p class="pat-help">Generate a token for the Plasma widget or other clients that cannot use the Google session. The secret is shown once.</p>
+      <ul id="pat-list" class="pat-list"></ul>
+      <div class="pat-create-row">
+        <label>Label
+          <input type="text" id="pat-label-input" maxlength="120" value="Plasma taskbar">
+        </label>
+        <button type="button" id="pat-create-btn" class="kebab-trigger" style="border: 1px solid var(--accent-primary);">Generate Token</button>
+      </div>
+      <div id="pat-secret-box" class="pat-secret-box" hidden>
+        <p>Copy this token now. It will not be shown again.</p>
+        <code id="pat-secret-value"></code>
+        <button type="button" id="pat-copy-btn" class="kebab-trigger">Copy</button>
+      </div>
+      <p id="pat-status" class="pat-status" hidden></p>
+    </section>
+  </dialog>
+
+  <dialog id="modal-sharing" class="hud-overlay">
+    <div class="overlay-header">
+      <h3>Sharing</h3>
+      <button type="button" class="kebab-trigger" data-close-overlay>×</button>
+    </div>
+    <p class="pat-help">Share your Body Language data with a Google account. They can sign in and choose your profile from Viewing.</p>
+    <h4>People I share with</h4>
+    <ul id="share-outgoing-list" class="pat-list"></ul>
+    <div class="pat-create-row">
+      <label>Email
+        <input type="email" id="share-email-input" maxlength="255" placeholder="doctor@example.com">
+      </label>
+      <label>Name
+        <input type="text" id="share-name-input" maxlength="120" placeholder="Optional">
+      </label>
+      <button type="button" id="share-create-btn" class="kebab-trigger" style="border: 1px solid var(--accent-primary);">Share</button>
+    </div>
+    <h4 style="margin-top: 1rem;">Shared with me</h4>
+    <ul id="share-incoming-list" class="pat-list"></ul>
+    <p id="share-status" class="pat-status" hidden></p>
+  </dialog>
+
+  <dialog id="modal-weigh-in" class="hud-overlay">
+    <div class="overlay-header">
+      <h3>Weigh myself</h3>
+      <button type="button" class="kebab-trigger" data-close-overlay>×</button>
+    </div>
+    <p class="pat-help">Type the number from a bathroom scale. This saves to your own profile.</p>
+    <form id="weigh-in-form" class="pat-create-row">
+      <label>Weight
+        <input type="number" id="weigh-weight-input" min="20" max="700" step="0.1" inputmode="decimal" required>
+      </label>
+      <label>Unit
+        <select id="weigh-unit-input">
+          <option value="lbs" selected>lbs</option>
+          <option value="kg">kg</option>
+        </select>
+      </label>
+      <button type="submit" class="kebab-trigger" style="border: 1px solid var(--accent-primary);">Save weight</button>
+    </form>
+    <p id="weigh-in-status" class="pat-status" hidden></p>
+  </dialog>
+
+  <!-- Shared overlay: AI meal logger is reachable from the nav on every HUD page. -->
+  <dialog id="modal-meal-logger" class="hud-overlay meal-logger-overlay">
+    <div class="overlay-header">
+      <h3>Meal Logger</h3>
+      <button type="button" class="kebab-trigger" data-close-overlay>×</button>
+    </div>
+    <p id="meal-setup-hint" class="pat-help" hidden>Set the Gemini API key in Runtime Tunables, then come back and snap the plate.</p>
+    <div class="meal-photo-row">
+      <label class="meal-photo-btn" id="meal-take-photo">
+        Take photo
+        <input type="file" id="meal-photo-input" class="meal-photo-file" accept="image/*,.heic,.heif" capture="environment">
+      </label>
+      <label class="meal-photo-btn" id="meal-choose-photo">
+        Choose photo
+        <input type="file" id="meal-photo-library" class="meal-photo-file" accept="image/*,.heic,.heif">
+      </label>
+      <button type="button" id="meal-photo-reset" class="kebab-trigger" hidden>New photo</button>
+    </div>
+    <img id="meal-photo-preview" class="meal-photo-preview" alt="" hidden>
+    <div id="meal-chat" class="meal-chat" hidden></div>
+    <div id="meal-choice-row" class="meal-choice-row" hidden></div>
+    <form id="meal-reply-form" class="meal-reply-form" hidden>
+      <input type="text" id="meal-reply-input" maxlength="500" placeholder="Or type a short answer">
+      <button type="submit" class="kebab-trigger" style="border: 1px solid var(--accent-primary);">Send</button>
+    </form>
+    <div class="meal-totals" data-telemetry-id="meal-effective-macros">Take a photo of the plate to start.</div>
+    <ul id="meal-item-list" class="meal-item-list"></ul>
+    <button type="button" id="meal-save-btn" class="kebab-trigger" style="border: 1px solid var(--accent-primary);" hidden>Save meal</button>
+    <p id="meal-status" class="pat-status" hidden></p>
+  </dialog>
+
+  {% block overlays %}{% endblock %}
+
+  <script type="module">
+    import { TriDotActivityController } from "/static/js/activity_indicator.js";
+    import { OfflineWriteQueue } from "/static/js/offline_queue.js";
+    import { TelemetryEventBus } from "/static/js/bus.js";
+    import { HolographicTwinController } from "/static/js/three_twin.js?v={{ app_version | default('0.5.0') }}";
+    import { GlucoseChart } from "/static/js/glucose_chart.js?v={{ app_version | default('0.5.0') }}";
+    import { VitalRangeCharts } from "/static/js/range_chart.js?v={{ app_version | default('0.5.0') }}";
+    import { ChartExplore } from "/static/js/chart_explore.js?v={{ app_version | default('0.5.0') }}";
+    import { PersonalAccessTokenPanel } from "/static/js/pat.js?v={{ app_version | default('0.5.0') }}";
+    import { ProfileSharePanel } from "/static/js/sharing.js?v={{ app_version | default('0.5.0') }}";
+    import { AccountMenu } from "/static/js/account_menu.js?v={{ app_version | default('0.5.0') }}";
+    import { MealLogger } from "/static/js/meal_logger.js?v={{ app_version | default('0.5.0') }}";
+    import { TunablesPanel } from "/static/js/tunables.js?v={{ app_version | default('0.5.0') }}";
+    import { WeighInPanel } from "/static/js/weigh_in.js?v={{ app_version | default('0.5.0') }}";
+    import { DeviceSettingsPanel } from "/static/js/devices.js?v={{ app_version | default('0.5.0') }}";
+
+    const activity = new TriDotActivityController("#global-tri-dot");
+    const offlineQueue = new OfflineWriteQueue(activity);
+    const twin = new HolographicTwinController("#three-twin-viewport");
+    const glucoseChart = new GlucoseChart("#glucose-chart", activity);
+    const vitalCharts = new VitalRangeCharts(activity);
+    const chartExplore = new ChartExplore(activity);
+    const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const viewProfileId = document.body.dataset.viewProfileId || "";
+    const wsQuery = viewProfileId ? `?profile_id=${encodeURIComponent(viewProfileId)}` : "";
+    const bus = new TelemetryEventBus(`${wsProtocol}//${window.location.host}/ws/telemetry${wsQuery}`, activity, twin, offlineQueue, glucoseChart, vitalCharts, chartExplore);
+    const accountMenu = new AccountMenu();
+    accountMenu.bind();
+    const mealLogger = new MealLogger(activity);
+    mealLogger.bind();
+    const tunablesPanel = new TunablesPanel();
+    tunablesPanel.bind();
+    const weighInPanel = new WeighInPanel();
+    weighInPanel.bind();
+
+    // Wire all vertical kebab & nav overlay triggers to native <dialog> blurred scrims
+    const openOverlay = (dialogId) => {
+      const dialog = document.getElementById(dialogId);
+      if (dialog && typeof dialog.showModal === "function") {
+        if (!dialog.open) dialog.showModal();
+        return true;
+      }
+      return false;
+    };
+
+    document.querySelectorAll("[data-overlay-target]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        openOverlay(btn.dataset.overlayTarget);
+      });
+    });
+
+    if (window.location.hash === "#meal-overlay") {
+      openOverlay("modal-meal-logger");
+    }
+
+    document.querySelectorAll("[data-close-overlay]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const dialog = btn.closest("dialog");
+        if (dialog) dialog.close();
+      });
+    });
+
+    // Live OKLCH Theme & Color Mode switching without page reload
+    const themeSel = document.getElementById("theme-selector");
+    const modeSel = document.getElementById("color-mode-selector");
+    if (themeSel) {
+      themeSel.addEventListener("change", (e) => {
+        document.documentElement.dataset.theme = e.target.value;
+      });
+    }
+    if (modeSel) {
+      modeSel.addEventListener("change", (e) => {
+        document.documentElement.dataset.colorMode = e.target.value;
+      });
+    }
+
+    const prefForm = document.getElementById("profile-preferences-form");
+    if (prefForm) {
+      prefForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const formData = Object.fromEntries(new FormData(prefForm).entries());
+        await offlineQueue.safeSend("/api/v1/profile/preferences", "POST", formData);
+        prefForm.closest("dialog")?.close();
+      });
+    }
+
+    const accountForm = document.getElementById("profile-account-form");
+    if (accountForm) {
+      accountForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const formData = Object.fromEntries(new FormData(accountForm).entries());
+        if (formData.height_cm) formData.height_cm = Number(formData.height_cm);
+        if (twin && (formData.biological_sex || formData.height_cm)) {
+          twin.onTelemetryPacket({
+            domain: "profile",
+            extra: {
+              biological_sex: formData.biological_sex,
+              height_cm: formData.height_cm,
+            },
+          });
+        }
+        await offlineQueue.safeSend("/api/v1/profile/preferences", "POST", formData);
+        glucoseChart.reload();
+        vitalCharts.reload();
+        accountForm.closest("dialog")?.close();
+      });
+    }
+
+    const patPanel = new PersonalAccessTokenPanel();
+    const devicePanel = new DeviceSettingsPanel(patPanel);
+    document.querySelectorAll('[data-overlay-target="modal-security"]').forEach((btn) => {
+      btn.addEventListener("click", () => {
+        patPanel.refresh();
+        devicePanel.refresh();
+      });
+    });
+
+    const sharePanel = new ProfileSharePanel();
+    document.querySelectorAll('[data-overlay-target="modal-sharing"]').forEach((btn) => {
+      btn.addEventListener("click", () => sharePanel.refresh());
+    });
+
+    const viewSelect = document.getElementById("profile-view-select");
+    if (viewSelect) {
+      viewSelect.addEventListener("change", async () => {
+        await fetch("/api/v1/profile/view", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({ profile_id: viewSelect.value }),
+        });
+        window.location.reload();
+      });
+    }
+  </script>
+</body>
+</html>

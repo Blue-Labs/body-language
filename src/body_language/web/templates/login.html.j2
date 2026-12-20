@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ theme_name | default('future-medicine') }}" data-color-mode="{{ color_scheme_mode | default('device') }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sign in — Body Language</title>
+  <link rel="preload" href="/static/css/themes.css?v={{ app_version | default('0.5.0') }}" as="style">
+  <link rel="stylesheet" href="/static/css/themes.css?v={{ app_version | default('0.5.0') }}">
+</head>
+<body class="login-shell">
+  <main class="login-card">
+    <p class="login-kicker">Body Language</p>
+    <h1>Sign in</h1>
+    <p class="login-copy">Use a Google account that has been granted access to this HUD.</p>
+    <p class="login-copy"><a href="/privacy">Privacy policy</a></p>
+    {% if error %}
+    <p class="login-error" role="alert">{{ error }}</p>
+    {% endif %}
+    {% if google_ready %}
+    <a class="google-signin" href="/auth/google/start{% if next_path and next_path != '/' %}?next={{ next_path | urlencode }}{% endif %}">
+      Sign in with Google
+    </a>
+    {% elif not fake_idp_ready %}
+    <p class="login-error" role="alert">Google sign-in is not configured on this server.</p>
+    {% endif %}
+    {% if fake_idp_ready %}
+    <section class="local-idp" aria-labelledby="local-idp-heading">
+      <h2 id="local-idp-heading">Local test sign-in</h2>
+      <p class="login-copy">This fake identity provider only works on this machine. Use it to check rendering and each person's HUD.</p>
+      {% for account in fake_idp_accounts %}
+      <form method="post" action="/auth/dev/login">
+        <input type="hidden" name="email" value="{{ account.email }}">
+        <input type="hidden" name="next" value="{{ next_path }}">
+        <button type="submit" class="local-signin">Sign in as {{ account.display_name }}</button>
+      </form>
+      {% endfor %}
+    </section>
+    {% endif %}
+  </main>
+</body>
+</html>
