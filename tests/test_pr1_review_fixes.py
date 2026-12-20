@@ -1,5 +1,8 @@
 """Regression coverage for PR #1 Bugbot auth, ingest, and HUD findings."""
 
+from datetime import UTC, datetime
+from uuid import uuid4
+
 import pyotp
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
@@ -7,7 +10,8 @@ from fastapi.testclient import TestClient
 from body_language.auth.gate import safe_local_next_path
 from body_language.auth.session import RollingSessionManager, TOTPService
 from body_language.core.crypto import CredentialVaultCrypto
-from body_language.db.repository import DEFAULT_PROFILE_ID
+from body_language.core.device_settings import ProfileDeviceSettings
+from body_language.db.repository import DEFAULT_PROFILE_ID, TelemetryRepository
 from body_language.main import create_app
 
 
@@ -248,3 +252,51 @@ def test_enrolled_totp_reissues_the_same_user_session() -> None:
         assert claims.user_id == DEFAULT_PROFILE_ID
         assert claims.is_app_owner is True
         assert claims.auth_method == "totp"
+
+
+async def test_shared_step_memory_uses_profile_local_day() -> None:
+    """Step peaks follow the profile timezone, including around UTC midnight."""
+    repository = TelemetryRepository(session_factory=None)
+    after_local_midnight = uuid4()
+    same_local_evening = uuid4()
+    await repository.save_device_settings(
+        ProfileDeviceSettings(user_id=after_local_midnight, timezone="America/New_York")
+    )
+    await repository.save_device_settings(
+        ProfileDeviceSettings(user_id=same_local_evening, timezone="America/New_York")
+    )
+    # 11:00 PM EST Nov 10 and 12:30 AM EST Nov 11 share the same UTC calendar day.
+    await repository.record_vital(
+        after_local_midnight,
+        "steps",
+        8000,
+        "count",
+        datetime(2026, 11, 11, 4, 0, tzinfo=UTC),
+    )
+    await repository.record_vital(
+        after_local_midnight,
+        "steps",
+        20,
+        "count",
+        datetime(2026, 11, 11, 5, 30, tzinfo=UTC),
+    )
+    remembered = repository._memory_profile_vitals[(after_local_midnight, "steps")]
+    assert remembered[1] == 20.0
+
+    # 6:00 PM EST and 8:00 PM EST Nov 10 span a UTC date change on the same local day.
+    await repository.record_vital(
+        same_local_evening,
+        "steps",
+        4000,
+        "count",
+        datetime(2026, 11, 10, 23, 0, tzinfo=UTC),
+    )
+    await repository.record_vital(
+        same_local_evening,
+        "steps",
+        3000,
+        "count",
+        datetime(2026, 11, 11, 1, 0, tzinfo=UTC),
+    )
+    remembered = repository._memory_profile_vitals[(same_local_evening, "steps")]
+    assert remembered[1] == 4000.0
