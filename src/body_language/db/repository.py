@@ -117,7 +117,9 @@ class DashboardSnapshot(UTCModel):
     glucose_display: str = "104 mg/dL →"
     glucose_recorded_at: datetime | None = None
     watch_hr_display: str = "68 bpm"
+    watch_hr_recorded_at: datetime | None = None
     watch_spo2_display: str = "98%"
+    watch_spo2_recorded_at: datetime | None = None
     watch_steps_display: str = "4,820"
     watch_steps_recorded_at: datetime | None = None
     watch_bp_display: str = "—"
@@ -1165,8 +1167,10 @@ class TelemetryRepository:
                         if metric == "heart_rate":
                             snap.watch_hr_display = f"{round(v_row.value)} bpm"
                             snap.watch_hr_bpm = round(float(v_row.value), 1)
+                            snap.watch_hr_recorded_at = v_row.time
                         elif metric == "spo2":
                             snap.watch_spo2_display = f"{round(v_row.value)}%"
+                            snap.watch_spo2_recorded_at = v_row.time
                 bp_rows: dict[str, TelemetryVitalModel] = {}
                 for metric in ("blood_pressure_systolic", "blood_pressure_diastolic"):
                     bp_row = (
@@ -1224,12 +1228,18 @@ class TelemetryRepository:
             snap.glucose_mg_dl = int(value_mg_dl)
             snap.glucose_rate_of_change = float(rate_of_change)
         heart = self._memory_profile_vitals.get((profile_id, "heart_rate"))
-        if heart is not None and snap.watch_hr_display in {"—", ""}:
+        if heart is not None and (
+            snap.watch_hr_recorded_at is None or heart[0] >= snap.watch_hr_recorded_at
+        ):
             snap.watch_hr_display = f"{round(heart[1])} bpm"
             snap.watch_hr_bpm = round(float(heart[1]), 1)
+            snap.watch_hr_recorded_at = heart[0]
         spo2 = self._memory_profile_vitals.get((profile_id, "spo2"))
-        if spo2 is not None and snap.watch_spo2_display in {"—", ""}:
+        if spo2 is not None and (
+            snap.watch_spo2_recorded_at is None or spo2[0] >= snap.watch_spo2_recorded_at
+        ):
             snap.watch_spo2_display = f"{round(spo2[1])}%"
+            snap.watch_spo2_recorded_at = spo2[0]
         steps = self._memory_profile_vitals.get((profile_id, "steps"))
         if steps is not None:
             settings = await self.load_device_settings(profile_id)
@@ -1274,9 +1284,11 @@ class TelemetryRepository:
         key = (user_id, metric_type)
         current = self._memory_profile_vitals.get(key)
         if metric_type == "steps" and current is not None:
-            if value < current[1] and recorded_at >= current[0]:
+            current_day = current[0].astimezone(UTC).date()
+            new_day = recorded_at.astimezone(UTC).date()
+            if new_day < current_day:
                 return
-            if recorded_at < current[0] and value <= current[1]:
+            if new_day == current_day and value < current[1]:
                 return
             if recorded_at == current[0]:
                 value = max(value, current[1])
