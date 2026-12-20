@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -85,10 +86,14 @@ internal class HealthSyncService : Service() {
             val allowed = context.checkSelfPermission("android.permission.health.READ_HEART_RATE")
             if (allowed != PackageManager.PERMISSION_GRANTED) return
             val intent = Intent(context, HealthSyncService::class.java)
-            if (Build.VERSION.SDK_INT >= 26) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            try {
+                if (Build.VERSION.SDK_INT >= 26) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (error: Exception) {
+                Log.w("BodyLanguage", "foreground health sync could not start", error)
             }
         }
     }

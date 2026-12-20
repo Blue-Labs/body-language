@@ -31,7 +31,7 @@ internal class WatchStepReceiverService : WearableListenerService() {
                         Log.w(HealthSync.TAG, "watch steps were not stored", error)
                     }
                 }
-            } else if (path == LIVE_HEART_RATE) {
+            } else if (path == LIVE_HEART_RATE || (path != null && path.startsWith("$LIVE_HEART_RATE/"))) {
                 val timestamps = data.getLongArray("timestamps") ?: continue
                 val bpms = data.getLongArray("bpms") ?: continue
                 val count = minOf(timestamps.size, bpms.size)

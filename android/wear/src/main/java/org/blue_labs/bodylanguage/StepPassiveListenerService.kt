@@ -186,7 +186,9 @@ class StepPassiveListenerService : PassiveListenerService() {
             Log.i(TAG, "heart rate points=${hrPoints.size} latest=${bpms.last()} bpm at ${hrPoints.last().first}")
             scope.launch {
                 try {
-                    val request = PutDataMapRequest.create("/live_heart_rate").apply {
+                    val request = PutDataMapRequest.create(
+                        "/live_heart_rate/${System.currentTimeMillis()}",
+                    ).apply {
                         dataMap.putLongArray("timestamps", times)
                         dataMap.putLongArray("bpms", bpms)
                         dataMap.putLong("sent_at", System.currentTimeMillis())

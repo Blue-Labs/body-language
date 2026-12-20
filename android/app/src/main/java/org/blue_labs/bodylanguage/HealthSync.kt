@@ -87,9 +87,8 @@ internal class HealthSync(private val context: Context) {
         val now = Instant.now()
         val points = mutableListOf<VitalPoint>()
         val heart = readHeartRate(client, now)
-        if (restingHrAllowed) {
-            points += readRestingHeartRate(client, now)
-        }
+        val resting = if (restingHrAllowed) readRestingHeartRate(client, now) else emptyList()
+        points += resting
         val spo2 = if (spo2Allowed) readSpo2(client, now) else null
         if (spo2 != null) points += spo2
         val skin = if (skinAllowed) readSkinTemperature(client, now) else null
@@ -105,6 +104,7 @@ internal class HealthSync(private val context: Context) {
 
         val ingested = if (points.isEmpty()) 0 else post(points)
         val heartIngested = deliverHeartRate(heart)
+        resting.lastOrNull()?.let { GatewayStore.setCursor(context, "resting_hr", it.recordedAt) }
         if (spo2 != null) GatewayStore.setCursor(context, "spo2", spo2.recordedAt)
         if (skin != null) GatewayStore.setCursor(context, "skin_temp", skin.recordedAt)
         if (bodyTemp != null) GatewayStore.setCursor(context, "body_temp", bodyTemp.recordedAt)
@@ -313,7 +313,6 @@ internal class HealthSync(private val context: Context) {
         val record = response.records.maxByOrNull { it.time } ?: return emptyList()
         if (!record.time.isAfter(since)) return emptyList()
         if (record.beatsPerMinute !in 25..240) return emptyList()
-        GatewayStore.setCursor(context, "resting_hr", record.time)
         return listOf(
             VitalPoint(
                 metricType = "heart_rate",
