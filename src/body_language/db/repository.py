@@ -734,6 +734,23 @@ class TelemetryRepository:
             avatar_url=row.avatar_url,
         )
 
+    async def load_totp_secret_encrypted(self, user_id: UUID) -> bytes | None:
+        """Returns the stored TOTP secret ciphertext for a user, if enrolled."""
+        if not self.db_available or self._session_factory is None:
+            return None
+        try:
+            async with self._session_factory() as session:
+                row = (
+                    await session.execute(
+                        select(UserModel.totp_secret_encrypted)
+                        .where(UserModel.id == user_id)
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                return bytes(row) if row else None
+        except Exception:
+            return None
+
     async def find_user_by_id(self, user_id: UUID) -> AuthenticatedUser | None:
         """Looks up a signed-in user by profile UUID."""
         if self.db_available and self._session_factory is not None:
@@ -1126,6 +1143,65 @@ class TelemetryRepository:
                 if peak_steps:
                     snap.watch_steps_display = f"{int(round(peak_steps.value)):,}"
                     snap.watch_steps_recorded_at = peak_steps.time
+                for metric, attr in [
+                    ("heart_rate", "watch_hr_display"),
+                    ("spo2", "watch_spo2_display"),
+                ]:
+                    v_row = (
+                        await session.execute(
+                            select(TelemetryVitalModel)
+                            .where(
+                                TelemetryVitalModel.user_id == profile_id,
+                                TelemetryVitalModel.metric_type == metric,
+                            )
+                            .order_by(TelemetryVitalModel.time.desc())
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    if v_row:
+                        if metric == "heart_rate":
+                            snap.watch_hr_display = f"{round(v_row.value)} bpm"
+                            snap.watch_hr_bpm = round(float(v_row.value), 1)
+                        elif metric == "spo2":
+                            snap.watch_spo2_display = f"{round(v_row.value)}%"
+                bp_rows: dict[str, TelemetryVitalModel] = {}
+                for metric in ("blood_pressure_systolic", "blood_pressure_diastolic"):
+                    bp_row = (
+                        await session.execute(
+                            select(TelemetryVitalModel)
+                            .where(
+                                TelemetryVitalModel.user_id == profile_id,
+                                TelemetryVitalModel.metric_type == metric,
+                            )
+                            .order_by(TelemetryVitalModel.time.desc())
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    if bp_row is not None:
+                        bp_rows[metric] = bp_row
+                systolic = bp_rows.get("blood_pressure_systolic")
+                diastolic = bp_rows.get("blood_pressure_diastolic")
+                if (
+                    systolic is not None
+                    and diastolic is not None
+                    and systolic.time == diastolic.time
+                ):
+                    snap.bp_systolic = int(round(systolic.value))
+                    snap.bp_diastolic = int(round(diastolic.value))
+                    snap.bp_systolic_at = systolic.time
+                    snap.bp_diastolic_at = diastolic.time
+                    snap.watch_bp_display = f"{snap.bp_systolic}/{snap.bp_diastolic}"
+                    snap.watch_bp_recorded_at = systolic.time
+                c_row = (
+                    await session.execute(
+                        select(TelemetryContextModel)
+                        .where(TelemetryContextModel.user_id == profile_id)
+                        .order_by(TelemetryContextModel.time.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if c_row:
+                    snap.posture_display = c_row.posture_state
         except Exception:
             self._apply_memory_scale(snap, profile_id)
         if snap.scale_weight_kg <= 0:
@@ -1501,23 +1577,24 @@ class TelemetryRepository:
         source: str = "galaxy_watch_9",
     ) -> None:
         recorded = ensure_utc(recorded_at)
-        if metric_type == "heart_rate":
-            self.snapshot.watch_hr_display = f"{round(value)} bpm"
-            self.snapshot.watch_hr_bpm = round(float(value), 1)
-            self._remember_vital("heart_rate", recorded, float(value))
-        elif metric_type == "spo2":
-            self.snapshot.watch_spo2_display = f"{round(value)}%"
-            self._remember_vital("spo2", recorded, float(value))
-        elif metric_type == "steps":
-            timezone_name = "America/New_York"
-            settings = await self.load_device_settings(user_id)
-            if settings.timezone:
-                timezone_name = settings.timezone
-            self.snapshot.note_daily_steps(value, recorded, timezone_name)
-            self._remember_vital("steps", recorded, float(value))
-        elif metric_type in {"blood_pressure_systolic", "blood_pressure_diastolic"}:
-            self._note_blood_pressure(metric_type, value, recorded)
-        self._projected_at[metric_type] = recorded
+        if user_id == DEFAULT_PROFILE_ID:
+            if metric_type == "heart_rate":
+                self.snapshot.watch_hr_display = f"{round(value)} bpm"
+                self.snapshot.watch_hr_bpm = round(float(value), 1)
+                self._remember_vital("heart_rate", recorded, float(value))
+            elif metric_type == "spo2":
+                self.snapshot.watch_spo2_display = f"{round(value)}%"
+                self._remember_vital("spo2", recorded, float(value))
+            elif metric_type == "steps":
+                timezone_name = "America/New_York"
+                settings = await self.load_device_settings(user_id)
+                if settings.timezone:
+                    timezone_name = settings.timezone
+                self.snapshot.note_daily_steps(value, recorded, timezone_name)
+                self._remember_vital("steps", recorded, float(value))
+            elif metric_type in {"blood_pressure_systolic", "blood_pressure_diastolic"}:
+                self._note_blood_pressure(metric_type, value, recorded)
+            self._projected_at[metric_type] = recorded
 
         if not self.db_available or self._session_factory is None:
             return
@@ -1674,8 +1751,9 @@ class TelemetryRepository:
         payload: ContextTelemetryPayload,
         resolved: ResolvedContextEvent,
     ) -> None:
-        self.snapshot.posture_display = resolved.posture_state
-        self._remember_context(ensure_utc(resolved.recorded_at), resolved.posture_state)
+        if user_id == DEFAULT_PROFILE_ID:
+            self.snapshot.posture_display = resolved.posture_state
+            self._remember_context(ensure_utc(resolved.recorded_at), resolved.posture_state)
         if payload.watch_heart_rate_bpm is not None:
             await self.record_vital(
                 user_id=user_id,

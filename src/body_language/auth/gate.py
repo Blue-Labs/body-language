@@ -38,6 +38,18 @@ def is_public_http_request(path: str, method: str) -> bool:
     return False
 
 
+def safe_local_next_path(next_path: str) -> str:
+    """Returns a same-origin path, rejecting protocol-relative and absolute URLs."""
+    cleaned = (next_path or "").strip() or "/"
+    if not cleaned.startswith("/"):
+        return "/"
+    if cleaned.startswith("//") or cleaned.startswith("/\\"):
+        return "/"
+    if "://" in cleaned:
+        return "/"
+    return cleaned
+
+
 def wants_html_response(request: Request) -> bool:
     """Detects browser navigations that should redirect to the login page."""
     if request.url.path.startswith("/api/") or request.url.path.startswith("/ws/"):

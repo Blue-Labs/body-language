@@ -43,6 +43,7 @@ from body_language.auth.gate import (
     read_bearer_token,
     read_session_claims,
     request_is_https,
+    safe_local_next_path,
     wants_html_response,
     websocket_session_claims,
 )
@@ -74,7 +75,11 @@ from body_language.core.chart_explore import (
     share_path,
 )
 from body_language.core.config import get_bootstrap_settings
-from body_language.core.crypto import decrypt_secret_text, encrypt_secret_text
+from body_language.core.crypto import (
+    CredentialVaultCrypto,
+    decrypt_secret_text,
+    encrypt_secret_text,
+)
 from body_language.core.device_settings import (
     ProfileDeviceSettings,
     ProfileDeviceSettingsUpdate,
@@ -950,7 +955,7 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
         if app.state.auth_enforced:
             claims = read_session_claims(request.cookies, app.state.session_manager)
             if claims is not None:
-                return RedirectResponse(url=next if next.startswith("/") else "/", status_code=303)
+                return RedirectResponse(url=safe_local_next_path(next), status_code=303)
         error_messages = {
             "denied": "That Google account is not allowed to open this HUD.",
             "oauth": "Google sign-in failed. Try again.",
@@ -968,7 +973,7 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
                 "google_ready": app.state.google_oauth.configured,
                 "fake_idp_ready": fake_ready,
                 "fake_idp_accounts": FAKE_IDP_ACCOUNTS if fake_ready else (),
-                "next_path": next if next.startswith("/") else "/",
+                "next_path": safe_local_next_path(next),
                 "error": error_messages.get(error or "", error),
             },
         )
@@ -1053,7 +1058,9 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
             is_app_owner=signed_in.is_app_owner,
             ttl_days=ttl_days,
         )
-        response = RedirectResponse(url=oauth_state.next_path, status_code=303)
+        response = RedirectResponse(
+            url=safe_local_next_path(oauth_state.next_path), status_code=303
+        )
         apply_session_cookie(response, token, ttl_days, request_is_https(request))
         response.delete_cookie(OAUTH_STATE_COOKIE, path="/")
         return response
@@ -1088,7 +1095,7 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
             is_app_owner=user.is_app_owner,
             ttl_days=ttl_days,
         )
-        next_path = next if next.startswith("/") else "/"
+        next_path = safe_local_next_path(next)
         response = RedirectResponse(url=next_path, status_code=303)
         apply_session_cookie(response, token, ttl_days, request_is_https(request))
         return response
@@ -1222,13 +1229,27 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
 
     async def ingest_profile_id(request: Request) -> UUID:
         bearer = read_bearer_token(request.headers.get("authorization"))
-        if not bearer:
+        if bearer:
+            pat = await app.state.repository.authenticate_personal_access_token(bearer)
+            if pat is None or INGEST_WRITE_SCOPE not in pat.scopes:
+                raise HTTPException(status_code=401, detail="Device ingest token required")
+            await app.state.repository.touch_personal_access_token(pat.id)
+            return pat.user_id
+        claims = getattr(request.state, "session", None)
+        if claims is None:
+            claims = read_session_claims(request.cookies, app.state.session_manager)
+        if claims is not None:
+            return claims.user_id
+        if not app.state.auth_enforced:
             return DEFAULT_PROFILE_ID
-        pat = await app.state.repository.authenticate_personal_access_token(bearer)
-        if pat is None or INGEST_WRITE_SCOPE not in pat.scopes:
-            raise HTTPException(status_code=401, detail="Device ingest token required")
-        await app.state.repository.touch_personal_access_token(pat.id)
-        return pat.user_id
+        raise HTTPException(status_code=401, detail="Device ingest token required")
+
+    def require_app_owner(request: Request) -> None:
+        if not app.state.auth_enforced:
+            return
+        claims = getattr(request.state, "session", None)
+        if claims is None or not claims.is_app_owner:
+            raise HTTPException(status_code=403, detail="Only the app owner can do this")
 
     def request_profile_id(request: Request) -> UUID:
         claims = getattr(request.state, "session", None)
@@ -1243,7 +1264,8 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
     async def get_glucose_current(request: Request) -> GlucoseCurrentView:
         view_profile_id = await resolve_view_profile_id(request)
         snap = await app.state.repository.load_hud_snapshot(view_profile_id)
-        chart = await current_glucose_chart(profile_id=view_profile_id)
+        subject = await default_chart_subject(request)
+        chart = await current_glucose_chart(profile_id=view_profile_id, subject=subject)
         recorded = snap.glucose_recorded_at
         age_seconds = None
         stale = True
@@ -1702,13 +1724,9 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
         existing = app.state.tunables._cache.get(payload.key)
         if existing is None:
             raise HTTPException(status_code=404, detail=f"Tunable '{payload.key}' not found")
+        require_app_owner(request)
         stored_value = payload.value
         if is_secret_tunable(payload.key):
-            claims = getattr(request.state, "session", None)
-            if app.state.auth_enforced and (claims is None or not claims.is_app_owner):
-                raise HTTPException(
-                    status_code=403, detail="Only the app owner can set this tunable"
-                )
             plaintext = str(payload.value or "").strip()
             if len(plaintext) < 8:
                 raise HTTPException(status_code=400, detail="Gemini API key is too short")
@@ -1742,33 +1760,38 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
 
     @app.post("/api/v1/auth/totp/verify")
     async def verify_totp_and_issue_session(
+        request: Request,
         secret: str,
         code: str,
         response: Response,
     ) -> dict[str, Any]:
-        if not TOTPService.verify_code(secret, code):
+        claims = getattr(request.state, "session", None)
+        if claims is None:
+            claims = read_session_claims(request.cookies, app.state.session_manager)
+        if claims is None:
+            raise HTTPException(status_code=401, detail="Authentication required")
+        stored = await app.state.repository.load_totp_secret_encrypted(claims.user_id)
+        enrolled = None
+        if stored:
+            try:
+                enrolled = CredentialVaultCrypto(effective_master_key).decrypt_secret(stored)
+            except Exception:
+                enrolled = None
+        if not enrolled or not TOTPService.verify_code(enrolled, code):
             response.status_code = 401
             return {"authenticated": False, "detail": "Invalid OTP code"}
 
-        session_mgr = RollingSessionManager(effective_master_key)
-        ttl_days = app.state.tunables.get("auth.session_rolling_ttl_days", 7)
-        token, claims = session_mgr.issue_token(
-            user_id=uuid4(),
-            email="david@blue-labs.org",
-            display_name="David",
+        ttl_days = int(app.state.tunables.get("auth.session_rolling_ttl_days", 7))
+        token, refreshed = app.state.session_manager.issue_token(
+            user_id=claims.user_id,
+            email=claims.email,
+            display_name=claims.display_name,
             auth_method="totp",
-            is_app_owner=True,
+            is_app_owner=claims.is_app_owner,
             ttl_days=ttl_days,
         )
-        response.set_cookie(
-            key=RollingSessionManager.COOKIE_NAME,
-            value=token,
-            max_age=ttl_days * 86400,
-            httponly=True,
-            secure=True,
-            samesite="lax",
-        )
-        return {"authenticated": True, "expires_at": claims.expires_at.isoformat()}
+        apply_session_cookie(response, token, ttl_days, request_is_https(request))
+        return {"authenticated": True, "expires_at": refreshed.expires_at.isoformat()}
 
     def resolve_gemini_client() -> GeminiMealClient | None:
         injected = getattr(app.state, "gemini_meals", None)
@@ -2124,7 +2147,8 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
         return {"ingested_count": len(items)}
 
     @app.post("/api/v1/admin/purge-test-data")
-    async def purge_test_data(payload: PurgeTelemetryRequest) -> dict[str, Any]:
+    async def purge_test_data(request: Request, payload: PurgeTelemetryRequest) -> dict[str, Any]:
+        require_app_owner(request)
         deleted_counts = await app.state.repository.purge_telemetry(
             before_utc=payload.before_utc,
             source_filter=payload.source_filter,
