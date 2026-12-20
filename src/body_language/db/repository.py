@@ -1074,6 +1074,7 @@ class TelemetryRepository:
         user = await self.find_user_by_id(profile_id)
         snap = self._blank_snapshot(user)
         if not self.db_available or self._session_factory is None:
+            await self._apply_memory_telemetry(snap, profile_id)
             return snap
         try:
             async with self._session_factory() as session:
@@ -1223,11 +1224,11 @@ class TelemetryRepository:
             snap.glucose_mg_dl = int(value_mg_dl)
             snap.glucose_rate_of_change = float(rate_of_change)
         heart = self._memory_profile_vitals.get((profile_id, "heart_rate"))
-        if heart is not None:
+        if heart is not None and snap.watch_hr_display in {"—", ""}:
             snap.watch_hr_display = f"{round(heart[1])} bpm"
             snap.watch_hr_bpm = round(float(heart[1]), 1)
         spo2 = self._memory_profile_vitals.get((profile_id, "spo2"))
-        if spo2 is not None:
+        if spo2 is not None and snap.watch_spo2_display in {"—", ""}:
             snap.watch_spo2_display = f"{round(spo2[1])}%"
         steps = self._memory_profile_vitals.get((profile_id, "steps"))
         if steps is not None:
@@ -1236,7 +1237,12 @@ class TelemetryRepository:
             snap.note_daily_steps(steps[1], steps[0], timezone_name)
         systolic = self._memory_profile_vitals.get((profile_id, "blood_pressure_systolic"))
         diastolic = self._memory_profile_vitals.get((profile_id, "blood_pressure_diastolic"))
-        if systolic is not None and diastolic is not None and systolic[0] == diastolic[0]:
+        if (
+            systolic is not None
+            and diastolic is not None
+            and systolic[0] == diastolic[0]
+            and (snap.watch_bp_recorded_at is None or systolic[0] >= snap.watch_bp_recorded_at)
+        ):
             snap.bp_systolic = int(round(systolic[1]))
             snap.bp_diastolic = int(round(diastolic[1]))
             snap.bp_systolic_at = systolic[0]
@@ -1267,11 +1273,15 @@ class TelemetryRepository:
     ) -> None:
         key = (user_id, metric_type)
         current = self._memory_profile_vitals.get(key)
-        if current is not None and recorded_at < current[0]:
-            if metric_type != "steps" or value <= current[1]:
+        if metric_type == "steps" and current is not None:
+            if value < current[1] and recorded_at >= current[0]:
                 return
-        if metric_type == "steps" and current is not None and recorded_at == current[0]:
-            value = max(value, current[1])
+            if recorded_at < current[0] and value <= current[1]:
+                return
+            if recorded_at == current[0]:
+                value = max(value, current[1])
+        elif current is not None and recorded_at < current[0]:
+            return
         self._memory_profile_vitals[key] = (recorded_at, float(value))
 
     def _pat_from_row(self, row: PersonalAccessTokenModel) -> PersonalAccessTokenRecord:
