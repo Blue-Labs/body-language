@@ -167,6 +167,60 @@ def test_non_owner_cannot_purge_or_change_tunables() -> None:
             assert tunables.status_code == 200
 
 
+def test_non_owner_glucose_does_not_overwrite_owner_hud() -> None:
+    app = create_app()
+    with TestClient(app) as owner:
+        created = owner.post(
+            "/api/v1/profile/shares",
+            json={"email": "glucose.session@example.com", "display_name": "Glucose Session"},
+        )
+        assert created.status_code == 200
+        posted = owner.post(
+            "/api/v1/ingest/s26-batch",
+            json=[
+                {
+                    "metric_type": "glucose",
+                    "value": 110,
+                    "unit": "mg/dL",
+                    "source": "test_owner_glucose",
+                }
+            ],
+        )
+        assert posted.status_code == 200
+    viewer = _memory_user(app, "glucose.session@example.com")
+    token = _issue_session(app, viewer, is_app_owner=False)
+    owner_glucose_before = app.state.repository.snapshot.glucose_mg_dl
+    with TestClient(app, follow_redirects=False) as client:
+        client.cookies.clear()
+        client.cookies.set(RollingSessionManager.COOKIE_NAME, token)
+        posted = client.post(
+            "/api/v1/ingest/s26-batch",
+            json=[
+                {
+                    "metric_type": "glucose",
+                    "value": 188,
+                    "unit": "mg/dL",
+                    "source": "test_viewer_glucose",
+                }
+            ],
+        )
+        assert posted.status_code == 200
+        history = client.post(
+            "/api/v1/ingest/s26-batch?history=true",
+            json=[
+                {
+                    "metric_type": "heart_rate",
+                    "value": 141,
+                    "unit": "bpm",
+                    "source": "test_viewer_history",
+                }
+            ],
+        )
+        assert history.status_code == 200
+    assert app.state.repository.snapshot.glucose_mg_dl == owner_glucose_before
+    assert app.state.repository.snapshot.watch_hr_bpm != 141
+
+
 def test_enrolled_totp_reissues_the_same_user_session() -> None:
     master_key = Fernet.generate_key().decode("utf-8")
     app = create_app(master_key_override=master_key)
