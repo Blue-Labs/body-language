@@ -1,0 +1,99 @@
+{% extends "base.html.j2" %}
+
+{% block content %}
+<section class="hud-card span-full chart-explore" data-chart-explore aria-labelledby="chart-explore-title">
+  <div class="card-header">
+    <h2 id="chart-explore-title">{{ explore.title }} // {{ explore.subject.display_name }}</h2>
+    <a class="chart-back" href="/">Back to HUD</a>
+  </div>
+
+  <form class="chart-explore-toolbar" id="chart-explore-form">
+    <label>
+      Subject
+      <select name="subject" id="chart-subject">
+        {% for person in explore.subjects %}
+        <option value="{{ person.slug }}" {% if person.slug == explore.query.subject %}selected{% endif %}>{{ person.display_name }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <fieldset class="chart-period-set">
+      <legend>Period</legend>
+      <div class="chart-period-pills" role="group" aria-label="Chart period">
+        {% for period_id, period_label in explore.periods %}
+        <button type="button" class="chart-period-pill{% if period_id == explore.query.period %} is-active{% endif %}" data-period="{{ period_id }}" aria-pressed="{{ 'true' if period_id == explore.query.period else 'false' }}">{{ period_id }}</button>
+        {% endfor %}
+      </div>
+    </fieldset>
+    <label>
+      Range
+      <select name="range" id="chart-range">
+        {% for range_id, range_label in explore.range_filters %}
+        <option value="{{ range_id }}" {% if range_id == explore.query.range_filter %}selected{% endif %}>{{ range_label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    {% if explore.context_filters | length > 1 %}
+    <label>
+      Filter
+      <select name="context" id="chart-context">
+        {% for context_id, context_label in explore.context_filters %}
+        <option value="{{ context_id }}" {% if context_id == explore.query.context %}selected{% endif %}>{{ context_label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    {% endif %}
+    <label>
+      Sort
+      <select name="sort" id="chart-sort">
+        {% for sort_id, sort_label in explore.sorts %}
+        <option value="{{ sort_id }}" {% if sort_id == explore.query.sort %}selected{% endif %}>{{ sort_label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+  </form>
+
+  <p class="chart-share-url">Shareable URL: <a href="{{ explore.share_path }}" data-telemetry-id="chart-share-path">{{ explore.share_path }}</a></p>
+
+  <div id="explore-chart" class="{% if explore.kind == 'glucose' %}glucose-chart{% else %}range-chart{% endif %} chart-explore-plot" data-telemetry-id="explore-chart"></div>
+  <script type="application/json" id="explore-chart-data">{{ chart_embed_json | safe }}</script>
+  <script type="application/json" id="chart-explore-data">{{ explore_json | safe }}</script>
+  <div class="glucose-legend" data-telemetry-id="explore-legend"></div>
+  <div class="glucose-meta">
+    <span>Window <strong data-telemetry-id="explore-window-label">{{ explore.window_label }}</strong></span>
+    <span>Readings <strong data-telemetry-id="explore-reading-count">{{ explore.reading_count }}</strong></span>
+    {% if explore.kind == 'glucose' %}
+    <span>Time in range today <strong data-telemetry-id="glucose-tir-today">{% if explore.glucose_chart.tir_today_pct is not none %}{{ explore.glucose_chart.tir_today_pct }}%{% else %}—{% endif %}</strong></span>
+    <span>Rolling 24h <strong data-telemetry-id="glucose-tir-24h">{% if explore.glucose_chart.tir_24h_pct is not none %}{{ explore.glucose_chart.tir_24h_pct }}%{% else %}—{% endif %}</strong></span>
+    {% else %}
+    <span data-telemetry-id="explore-today-wrap" {% if not explore.range_chart.show_today %}hidden{% endif %}>Today <strong data-telemetry-id="explore-today">{% if explore.range_chart.today_pct is not none %}{{ explore.range_chart.today_pct }}%{% else %}—{% endif %}</strong></span>
+    <span><span data-telemetry-id="explore-chart-window-label">{{ explore.range_chart.window_label }}</span> <strong data-telemetry-id="explore-window">{% if explore.range_chart.window_pct is not none %}{{ explore.range_chart.window_pct }}%{% else %}—{% endif %}</strong></span>
+    {% endif %}
+  </div>
+  <p class="glucose-note" data-telemetry-id="explore-note">{% if explore.kind == 'glucose' %}{{ explore.glucose_chart.range_note }}{% else %}{{ explore.range_chart.range_note }}{% endif %}</p>
+
+  <table class="hud-table chart-readings-table">
+    <thead>
+      <tr>
+        <th>Time</th>
+        <th>Value</th>
+        <th>Range</th>
+        <th>Context</th>
+      </tr>
+    </thead>
+    <tbody data-telemetry-id="chart-readings-body">
+      {% for row in explore.rows %}
+      <tr>
+        <td>{{ row.recorded_at }}</td>
+        <td>{{ row.label }}</td>
+        <td>{{ row.marker }}</td>
+        <td>{{ row.context or "—" }}</td>
+      </tr>
+      {% else %}
+      <tr>
+        <td colspan="4">No readings match this view.</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endblock %}

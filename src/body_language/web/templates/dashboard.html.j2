@@ -1,0 +1,224 @@
+{% extends "base.html.j2" %}
+
+{% block content %}
+<!-- 1. Dexcom G7 Interstitial Glucose Card -->
+<section class="hud-card span-full" aria-labelledby="card-glucose-title">
+  <div class="card-header">
+    <h2 id="card-glucose-title"><a href="{{ chart_links.glucose }}">Dexcom G7 // Glucose</a></h2>
+    <button type="button" class="kebab-trigger" data-overlay-target="modal-meal-logger" aria-label="Glucose options">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>
+    </button>
+  </div>
+  <div class="metric-readout" data-telemetry-id="glucose-current">{{ initial_glucose | default('104 mg/dL →') }}</div>
+  <small>Updated: <span data-telemetry-id="glucose-current-ts">Just now</span></small>
+  <a class="chart-drill" href="{{ chart_links.glucose }}" aria-label="Open glucose chart">
+    <div id="glucose-chart" class="glucose-chart" data-telemetry-id="glucose-chart"></div>
+  </a>
+  <script type="application/json" id="glucose-chart-data">{{ glucose_chart_json | safe }}</script>
+  <div class="glucose-legend" data-telemetry-id="glucose-legend"></div>
+  <div class="glucose-meta">
+    <span>Time in range today <strong data-telemetry-id="glucose-tir-today">{% if glucose_chart.tir_today_pct is not none %}{{ glucose_chart.tir_today_pct }}%{% else %}—{% endif %}</strong></span>
+    <span>Rolling 24h <strong data-telemetry-id="glucose-tir-24h">{% if glucose_chart.tir_24h_pct is not none %}{{ glucose_chart.tir_24h_pct }}%{% else %}—{% endif %}</strong></span>
+  </div>
+  <p class="glucose-note" data-telemetry-id="glucose-range-note">{{ glucose_chart.range_note }}</p>
+</section>
+
+<!-- 2. Galaxy Watch 9 Vitals & Context Card -->
+<section class="hud-card span-full" aria-labelledby="card-watch-title">
+  <div class="card-header">
+    <h2 id="card-watch-title">Galaxy Watch 9 // Vitals</h2>
+    <button type="button" class="kebab-trigger" data-overlay-target="modal-geofence-editor" aria-label="Watch options">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>
+    </button>
+  </div>
+  <div class="metric-readout" data-telemetry-id="watch-hr-current">{{ initial_hr | default('68 bpm') }}</div>
+  <div>
+    SpO2: <strong data-telemetry-id="watch-spo2-current">{{ initial_spo2 | default('98%') }}</strong> |
+    Steps: <strong data-telemetry-id="watch-steps-current">{{ initial_steps | default('4,820') }}</strong> |
+    BP: <strong data-telemetry-id="watch-bp-current">{{ initial_bp | default('—') }}</strong> |
+    Context: <strong data-telemetry-id="context-posture-current">{{ initial_posture | default('AT_KEYBOARD') }}</strong>
+  </div>
+  <div class="vital-chart-grid">
+    <div class="hr-chart-span">
+      <p class="range-chart-title"><a href="{{ chart_links['heart-rate'] }}">Heart rate</a></p>
+      <a class="chart-drill" href="{{ chart_links['heart-rate'] }}" aria-label="Open heart rate chart">
+        <div id="heart-rate-chart" class="range-chart" data-telemetry-id="heart-rate-chart"></div>
+      </a>
+      <script type="application/json" id="heart-rate-chart-data">{{ heart_rate_chart_json | safe }}</script>
+      <div class="glucose-legend" data-telemetry-id="heart-rate-legend"></div>
+      <div class="glucose-meta">
+        <span data-telemetry-id="heart-rate-today-wrap">Today <strong data-telemetry-id="heart-rate-today">{% if vital_charts.heart_rate.today_pct is not none %}{{ vital_charts.heart_rate.today_pct }}%{% else %}—{% endif %}</strong></span>
+        <span><span data-telemetry-id="heart-rate-window-label">{{ vital_charts.heart_rate.window_label }}</span> <strong data-telemetry-id="heart-rate-window">{% if vital_charts.heart_rate.window_pct is not none %}{{ vital_charts.heart_rate.window_pct }}%{% else %}—{% endif %}</strong></span>
+      </div>
+      <p class="glucose-note" data-telemetry-id="heart-rate-note">{{ vital_charts.heart_rate.range_note }}</p>
+    </div>
+    <div>
+      <p class="range-chart-title"><a href="{{ chart_links.spo2 }}">SpO2</a></p>
+      <a class="chart-drill" href="{{ chart_links.spo2 }}" aria-label="Open SpO2 chart">
+        <div id="spo2-chart" class="range-chart" data-telemetry-id="spo2-chart"></div>
+      </a>
+      <script type="application/json" id="spo2-chart-data">{{ spo2_chart_json | safe }}</script>
+      <div class="glucose-legend" data-telemetry-id="spo2-legend"></div>
+      <div class="glucose-meta">
+        <span data-telemetry-id="spo2-today-wrap">Today <strong data-telemetry-id="spo2-today">{% if vital_charts.spo2.today_pct is not none %}{{ vital_charts.spo2.today_pct }}%{% else %}—{% endif %}</strong></span>
+        <span><span data-telemetry-id="spo2-window-label">{{ vital_charts.spo2.window_label }}</span> <strong data-telemetry-id="spo2-window">{% if vital_charts.spo2.window_pct is not none %}{{ vital_charts.spo2.window_pct }}%{% else %}—{% endif %}</strong></span>
+      </div>
+      <p class="glucose-note" data-telemetry-id="spo2-note">{{ vital_charts.spo2.range_note }}</p>
+    </div>
+    <div class="bp-chart-span">
+      <p class="range-chart-title"><a href="{{ chart_links['blood-pressure'] }}">Blood pressure</a></p>
+      <a class="chart-drill" href="{{ chart_links['blood-pressure'] }}" aria-label="Open blood pressure chart">
+        <div id="blood-pressure-chart" class="range-chart" data-telemetry-id="blood-pressure-chart"></div>
+      </a>
+      <script type="application/json" id="blood-pressure-chart-data">{{ blood_pressure_chart_json | safe }}</script>
+      <div class="glucose-legend" data-telemetry-id="blood-pressure-legend"></div>
+      <div class="glucose-meta">
+        <span data-telemetry-id="blood-pressure-today-wrap">Today <strong data-telemetry-id="blood-pressure-today">{% if vital_charts.blood_pressure.today_pct is not none %}{{ vital_charts.blood_pressure.today_pct }}%{% else %}—{% endif %}</strong></span>
+        <span><span data-telemetry-id="blood-pressure-window-label">{{ vital_charts.blood_pressure.window_label }}</span> <strong data-telemetry-id="blood-pressure-window">{% if vital_charts.blood_pressure.window_pct is not none %}{{ vital_charts.blood_pressure.window_pct }}%{% else %}—{% endif %}</strong></span>
+      </div>
+      <p class="glucose-note" data-telemetry-id="blood-pressure-note">{{ vital_charts.blood_pressure.range_note }}</p>
+    </div>
+  </div>
+</section>
+
+<!-- 3. Ablegrid Scale (FI2016LB) Card -->
+<section class="hud-card span-full" aria-labelledby="card-scale-title">
+  <div class="card-header">
+    <h2 id="card-scale-title">Ablegrid A-Scale X // BIA</h2>
+    <button type="button" class="kebab-trigger" data-overlay-target="modal-scale-formulas" aria-label="Inspect Scale Formulas">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>
+    </button>
+  </div>
+  <div class="metric-readout" data-telemetry-id="scale-weight-current">{{ initial_weight | default('181.8 lbs') }}</div>
+  <div>
+    Body Fat: <strong data-telemetry-id="scale-bf-current">{{ initial_bf | default('18.4%') }}</strong> |
+    BMR: <strong data-telemetry-id="scale-bmr-current">{{ initial_bmr | default('1,825 kcal') }}</strong>
+  </div>
+  <div>
+    Height: <strong data-telemetry-id="scale-height-current">{{ initial_height | default('180 cm') }}</strong> |
+    BMI: <strong data-telemetry-id="scale-bmi-current">{{ initial_bmi | default('25.5') }}</strong>
+  </div>
+  <p class="range-chart-title"><a href="{{ chart_links['body-fat'] }}">Body fat</a></p>
+  <a class="chart-drill" href="{{ chart_links['body-fat'] }}" aria-label="Open body fat chart">
+    <div id="body-fat-chart" class="range-chart" data-telemetry-id="body-fat-chart"></div>
+  </a>
+  <script type="application/json" id="body-fat-chart-data">{{ body_fat_chart_json | safe }}</script>
+  <div class="glucose-legend" data-telemetry-id="body-fat-legend"></div>
+  <div class="glucose-meta">
+    <span data-telemetry-id="body-fat-today-wrap" {% if not vital_charts.body_fat.show_today %}hidden{% endif %}>Today <strong data-telemetry-id="body-fat-today">—</strong></span>
+    <span><span data-telemetry-id="body-fat-window-label">{{ vital_charts.body_fat.window_label }}</span> <strong data-telemetry-id="body-fat-window">{% if vital_charts.body_fat.window_pct is not none %}{{ vital_charts.body_fat.window_pct }}%{% else %}—{% endif %}</strong></span>
+  </div>
+  <p class="glucose-note" data-telemetry-id="body-fat-note">{{ vital_charts.body_fat.range_note }}</p>
+</section>
+
+<!-- 4. Three.js Holographic Biometric Digital Twin -->
+<section class="hud-card span-full" aria-labelledby="card-twin-title">
+  <div class="card-header">
+    <h2 id="card-twin-title">3D Holographic Biometric Twin & Metabolic Telemetry</h2>
+    <button type="button" class="kebab-trigger" data-overlay-target="modal-tunables" aria-label="3D Viewport Tunables">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>
+    </button>
+  </div>
+  <div
+    id="three-twin-viewport"
+    data-biological-sex="{{ twin_biological_sex | default(user_biological_sex | default('male')) }}"
+    data-height-cm="{{ twin_height_cm | default(user_height_cm | default(180.0)) }}"
+    data-weight-kg="{{ initial_weight_kg | default(82.46) }}"
+    data-body-fat-pct="{{ initial_bf_pct | default(18.4) }}"
+    data-visceral-fat="{{ initial_visceral_fat | default(8.5) }}"
+    data-muscle-mass-kg="{{ initial_muscle_mass_kg | default(36.2) }}"
+    data-glucose-mg-dl="{{ initial_glucose_mg_dl | default(104) }}"
+    data-glucose-roc="{{ initial_glucose_roc | default(0.0) }}"
+    data-heart-rate-bpm="{{ initial_hr_bpm | default(68.0) }}"
+  ></div>
+  <small style="color: var(--text-muted); font-size: 0.76rem;">
+    3D Reference Anatomy: NIH HuBMAP Common Coordinate Framework (CC BY 4.0)
+  </small>
+</section>
+{% endblock %}
+
+{% block overlays %}
+<!-- Blurred Scrim Overlay: Transparent Scale BIA Formulas & Fitdays Comparison -->
+<dialog id="modal-scale-formulas" class="hud-overlay">
+  <div class="overlay-header">
+    <h3>Ablegrid FI2016LB — Transparent BIA Formulas</h3>
+    <button type="button" class="kebab-trigger" data-close-overlay>×</button>
+  </div>
+  <table class="hud-table">
+    <thead>
+      <tr>
+        <th>Metric</th>
+        <th>Blue Labs Direct</th>
+        <th>Fitdays App</th>
+        <th>Formula</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Body Fat %</td>
+        <td data-telemetry-id="bia-calc-bf">18.4%</td>
+        <td data-telemetry-id="bia-fitdays-bf">18.9%</td>
+        <td><code>((W - LBM) / W) * 100</code></td>
+      </tr>
+      <tr>
+        <td>Muscle Mass</td>
+        <td data-telemetry-id="bia-calc-smm">36.2 kg</td>
+        <td data-telemetry-id="bia-fitdays-smm">35.8 kg</td>
+        <td><code>LBM * k_sex</code></td>
+      </tr>
+    </tbody>
+  </table>
+</dialog>
+
+<!-- Blurred Scrim Overlay: Runtime Database Tunables -->
+<dialog id="modal-tunables" class="hud-overlay">
+  <div class="overlay-header">
+    <h3>Database Runtime Tunables</h3>
+    <button type="button" class="kebab-trigger" data-close-overlay>×</button>
+  </div>
+  <p style="margin-bottom: 0.75rem; font-size: 0.88rem;">Hot-reloadable settings stored in PostgreSQL <code>tunables</code> meta table (synced via <code>LISTEN tunables_updated</code>).</p>
+  {% if is_app_owner %}
+  <section class="pat-panel" aria-labelledby="gemini-tunable-heading">
+    <h4 id="gemini-tunable-heading">Gemini API key</h4>
+    <p class="pat-help">Global meal-logger key. It is writable only, and the stored value is never shown again.</p>
+    <p>Status: <strong data-telemetry-id="tunable-ai.gemini_api_key">{% for t in tunables_list %}{% if t.key == "ai.gemini_api_key" %}{{ t.public_value() }}{% endif %}{% endfor %}</strong></p>
+    <form id="gemini-tunable-form" class="pat-create-row">
+      <label>API key
+        <input type="password" id="gemini-tunable-input" maxlength="256" autocomplete="off">
+      </label>
+      <button type="submit" class="kebab-trigger" style="border: 1px solid var(--accent-primary);">Save key</button>
+    </form>
+    <p id="gemini-tunable-status" class="pat-status" hidden></p>
+  </section>
+  {% endif %}
+  {% if tunables_list %}
+  <table class="hud-table">
+    <thead>
+      <tr>
+        <th>Key</th>
+        <th>Category</th>
+        <th>Value</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for t in tunables_list %}
+      <tr>
+        <td><code>{{ t.key }}</code></td>
+        <td>{{ t.category }}</td>
+        <td data-telemetry-id="tunable-{{ t.key }}">{{ t.public_value() }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</dialog>
+
+<!-- Blurred Scrim Overlay: Geofence Polygon Editor -->
+<dialog id="modal-geofence-editor" class="hud-overlay">
+  <div class="overlay-header">
+    <h3>PostGIS Geofence & Posture Zones</h3>
+    <button type="button" class="kebab-trigger" data-close-overlay>×</button>
+  </div>
+  <p style="font-size: 0.88rem;">Correlates workstation keyboard idle/typing state and S26 Ultra GPS polygons with glucose and HR.</p>
+</dialog>
+{% endblock %}

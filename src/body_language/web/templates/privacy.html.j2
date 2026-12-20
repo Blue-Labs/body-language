@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="{{ theme_name | default('future-medicine') }}" data-color-mode="{{ color_scheme_mode | default('device') }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Privacy — Body Language</title>
+  <link rel="preload" href="/static/css/themes.css?v={{ app_version | default('0.5.0') }}" as="style">
+  <link rel="stylesheet" href="/static/css/themes.css?v={{ app_version | default('0.5.0') }}">
+</head>
+<body class="login-shell privacy-shell">
+  <main class="login-card privacy-card">
+    <p class="login-kicker">BlueLabs LLC</p>
+    <h1>Body Language privacy policy</h1>
+    <p class="login-copy">Effective 19 December 2026. This policy covers the Body Language Android app, Wear OS companion, and the HUD at <a href="https://bodylanguage.blue-labs.org">bodylanguage.blue-labs.org</a>.</p>
+
+    <h2>Who we are</h2>
+    <p>Body Language is operated by BlueLabs LLC. Contact: <a href="mailto:admin@blue-labs.org">admin@blue-labs.org</a>.</p>
+
+    <h2>What the Android app reads</h2>
+    <p>With your permission, the phone app reads Health Connect records that your watch, phone, or health apps have already stored:</p>
+    <ul>
+      <li>Heart rate</li>
+      <li>Resting heart rate, if you grant that permission</li>
+      <li>Oxygen saturation, if you grant that permission</li>
+      <li>Steps</li>
+      <li>Skin temperature, if you grant that permission</li>
+      <li>Body temperature, if you grant that permission</li>
+      <li>Blood glucose, if you grant that permission</li>
+      <li>Blood pressure, if you grant that permission</li>
+    </ul>
+    <p>The app can also read those records in the background so the HUD stays current. The Wear OS companion can read heart rate and step activity on the watch and send those readings to the paired phone.</p>
+
+    <h2>Where the readings go</h2>
+    <p>The app sends those readings only to the Body Language server you enter in the app. The default server is <code>https://bodylanguage.blue-labs.org</code>. The phone ingest token from Security tells the server which person the readings belong to.</p>
+    <p>BlueLabs LLC stores the readings in the Body Language database so the signed-in HUD, charts, and invited profile shares can display them. We do not sell this data, use it for advertising, or share it with data brokers.</p>
+
+    <h2>Website account data</h2>
+    <p>The HUD uses Google sign-in. We store the Google account identifier, email address, display name, and avatar needed to open your profile. If you save Dexcom Share credentials, they are encrypted in the Body Language vault and used only to poll your glucose readings.</p>
+
+    <h2>Sharing</h2>
+    <p>Your telemetry stays on your profile unless you invite another Body Language user from Sharing. Invited people can view the data you choose to share.</p>
+
+    <h2>Retention and deletion</h2>
+    <p>Readings stay in the Body Language database until an operator deletes them or you ask BlueLabs LLC to remove your profile data. Follow the steps on the <a href="/privacy/delete">data deletion page</a>, or contact <a href="mailto:admin@blue-labs.org">admin@blue-labs.org</a> to request access or deletion.</p>
+
+    <h2>Security</h2>
+    <p>The public site uses HTTPS. Session cookies are HTTP-only. Dexcom secrets are encrypted at rest. The Android app does not allow cleartext traffic.</p>
+
+    <h2>Children</h2>
+    <p>Body Language is intended for adults who have been invited to the HUD.</p>
+
+    <p class="login-copy"><a href="/login">Back to sign in</a></p>
+  </main>
+</body>
+</html>

@@ -1,0 +1,76 @@
+{% extends "base.html.j2" %}
+
+{% block content %}
+<section class="hud-card span-full setup-guide" aria-labelledby="setup-title">
+  <div class="card-header">
+    <h2 id="setup-title">How to hook up your devices</h2>
+    <a class="chart-back" href="/">Back to HUD</a>
+  </div>
+  <p class="setup-lead">Each person signs in with their own account, then puts their own Dexcom, watch, phone, and scale details in <strong>Security → My devices and APIs</strong>. Nothing here is shared with other people unless you invite them from Sharing.</p>
+
+  <h3>1. Sign in and open Security</h3>
+  <ol>
+    <li>Sign in with the Google account that was invited to Body Language.</li>
+    <li>Open the account menu in the top right, then <strong>Security</strong>.</li>
+    <li>Fill in <strong>My devices and APIs</strong> and save.</li>
+  </ol>
+
+  <h3>2. Dexcom G7 Share</h3>
+  <ol>
+    <li>On the phone that runs Dexcom G7, open the Dexcom app.</li>
+    <li>Turn on <strong>Share</strong> and add at least one follower. Share has to stay on or Body Language cannot read the G7.</li>
+    <li>Use that same Dexcom username and password. A follower login is not the Share publisher login.</li>
+    <li>In Body Language Security, enter the Dexcom Share username and password, pick the region, leave polling on, and save.</li>
+    <li>Wait about five minutes. Your glucose card should show the latest G7 reading.</li>
+  </ol>
+
+  <h3>3. Phone ingest token</h3>
+  <ol>
+    <li>In Security, click <strong>Generate phone ingest token</strong> and copy it. It is shown once.</li>
+    <li>Install the Body Language Android app on the phone that will send watch and health-app readings.</li>
+    <li>Paste the server address <code>https://bodylanguage.blue-labs.org</code> and the ingest token, then save.</li>
+    <li>The token tells the server that those readings belong to you.</li>
+  </ol>
+
+  <h3>4. Samsung Health, Health Connect, and Galaxy Watch</h3>
+  <ol>
+    <li>Pair the Galaxy Watch with the Galaxy Wearable / Galaxy Watch plugin on the phone.</li>
+    <li>Open Samsung Health and confirm heart rate, SpO2, steps, and any blood pressure readings are arriving from the watch.</li>
+    <li>In Samsung Health, allow sharing into <strong>Health Connect</strong>.</li>
+    <li>On the phone, open Settings → Apps → Samsung Health → Battery, and set it to Unrestricted. Do the same for the watch plugin.</li>
+    <li>Open the Body Language Android app, tap <strong>Allow health data</strong>, and grant Health Connect read access for heart rate, oxygen, steps, blood pressure, and related vitals.</li>
+    <li>Tap <strong>Sync now</strong>. Leave the app installed so it can keep posting readings.</li>
+    <li>If you know the watch Bluetooth address, you can also save it in Security. The phone app is the usual path for day-to-day vitals.</li>
+  </ol>
+
+  <h3>5. Pixel 10 and Google Health</h3>
+  <ol>
+    <li>Install Body Language from the internal testing Play link while signed in as the invited Google account.</li>
+    <li>Pair the Pixel Watch, or any Fitbit, in the <strong>Google Health</strong> app and confirm heart rate and steps are arriving there.</li>
+    <li>In Google Health, open <strong>Connections → Partner apps → Health Connect</strong> and allow Google Health to write heart rate, resting heart rate, steps, skin temperature, and body temperature.</li>
+    <li>In Health Connect, open Body Language and allow those same reads, plus background and history access.</li>
+    <li>Paste the phone ingest token from Security, save, tap <strong>Allow health data</strong>, then <strong>Sync now</strong>.</li>
+    <li>Google Health does not write SpO2 into Health Connect. Heart rate and steps are the readings the Pixel path depends on.</li>
+  </ol>
+
+  <h3>6. Ablegrid scale</h3>
+  <ol>
+    <li>If you have the Ablegrid smart scale, weigh in as usual and save the scale Bluetooth address in Security if you have it.</li>
+    <li>If you do not have a smart scale, use <strong>Weigh myself</strong> in the left menu and type the bathroom-scale weight. That writes to your own profile.</li>
+  </ol>
+
+  <h3>7. Optional Plasma glucose widget</h3>
+  <ol>
+    <li>In Security, generate a Personal Access Token for the Plasma taskbar.</li>
+    <li>Paste that read-only token into the widget. It can read your current glucose and cannot post device data.</li>
+  </ol>
+
+  <h3>8. Check that it worked</h3>
+  <ul>
+    <li>The HUD cards show your glucose, heart rate, steps, and weight after the next sync.</li>
+    <li>If you carry a phone and a watch, Body Language keeps the higher daily step total from those devices.</li>
+    <li>Viewing in the header should stay on <strong>Mine</strong> unless you are looking at someone who shared with you.</li>
+    <li>If a card stays empty, reopen Security and confirm the Dexcom password is saved, the phone token is in the Android app, and Health Connect permissions are granted.</li>
+  </ul>
+</section>
+{% endblock %}

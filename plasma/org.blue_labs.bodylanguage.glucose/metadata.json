@@ -1,0 +1,23 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Blue Labs"
+            }
+        ],
+        "Category": "Health",
+        "Description": "Shows the current Body Language Dexcom glucose reading in the Plasma panel.",
+        "EnabledByDefault": true,
+        "FormFactors": [
+            "desktop"
+        ],
+        "Icon": "view-statistics",
+        "Id": "org.blue_labs.bodylanguage.glucose",
+        "License": "Proprietary",
+        "Name": "Body Language Glucose",
+        "Version": "0.5.43",
+        "Website": "https://bodylanguage.blue-labs.org"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}
