@@ -378,6 +378,8 @@ class TelemetryRepository:
         self._body_fat_points: dict[datetime, float] = {}
         self._context_points: dict[datetime, str] = {}
         self._projected_at: dict[str, datetime] = {}
+        self._memory_profile_glucose: dict[UUID, tuple[datetime, int, str, float]] = {}
+        self._memory_profile_vitals: dict[tuple[UUID, str], tuple[datetime, float]] = {}
 
     def _remember_glucose(self, recorded_at: datetime, value_mg_dl: int) -> None:
         self._glucose_points[recorded_at] = int(value_mg_dl)
@@ -1206,7 +1208,71 @@ class TelemetryRepository:
             self._apply_memory_scale(snap, profile_id)
         if snap.scale_weight_kg <= 0:
             self._apply_memory_scale(snap, profile_id)
+        await self._apply_memory_telemetry(snap, profile_id)
         return snap
+
+    async def _apply_memory_telemetry(self, snap: DashboardSnapshot, profile_id: UUID) -> None:
+        """Fills a non-owner snapshot from this process's latest in-memory readings."""
+        glucose = self._memory_profile_glucose.get(profile_id)
+        if glucose is not None and (
+            snap.glucose_recorded_at is None or glucose[0] >= snap.glucose_recorded_at
+        ):
+            recorded, value_mg_dl, trend_arrow, rate_of_change = glucose
+            snap.glucose_display = f"{value_mg_dl} mg/dL {trend_arrow}"
+            snap.glucose_recorded_at = recorded
+            snap.glucose_mg_dl = int(value_mg_dl)
+            snap.glucose_rate_of_change = float(rate_of_change)
+        heart = self._memory_profile_vitals.get((profile_id, "heart_rate"))
+        if heart is not None:
+            snap.watch_hr_display = f"{round(heart[1])} bpm"
+            snap.watch_hr_bpm = round(float(heart[1]), 1)
+        spo2 = self._memory_profile_vitals.get((profile_id, "spo2"))
+        if spo2 is not None:
+            snap.watch_spo2_display = f"{round(spo2[1])}%"
+        steps = self._memory_profile_vitals.get((profile_id, "steps"))
+        if steps is not None:
+            settings = await self.load_device_settings(profile_id)
+            timezone_name = settings.timezone or "America/New_York"
+            snap.note_daily_steps(steps[1], steps[0], timezone_name)
+        systolic = self._memory_profile_vitals.get((profile_id, "blood_pressure_systolic"))
+        diastolic = self._memory_profile_vitals.get((profile_id, "blood_pressure_diastolic"))
+        if systolic is not None and diastolic is not None and systolic[0] == diastolic[0]:
+            snap.bp_systolic = int(round(systolic[1]))
+            snap.bp_diastolic = int(round(diastolic[1]))
+            snap.bp_systolic_at = systolic[0]
+            snap.bp_diastolic_at = diastolic[0]
+            snap.watch_bp_display = f"{snap.bp_systolic}/{snap.bp_diastolic}"
+            snap.watch_bp_recorded_at = systolic[0]
+
+    def _remember_profile_glucose(
+        self,
+        user_id: UUID,
+        recorded_at: datetime,
+        value_mg_dl: int,
+        trend_arrow: str,
+        rate_of_change: float,
+    ) -> None:
+        current = self._memory_profile_glucose.get(user_id)
+        if current is not None and recorded_at < current[0]:
+            return
+        self._memory_profile_glucose[user_id] = (
+            recorded_at,
+            int(value_mg_dl),
+            trend_arrow,
+            float(rate_of_change),
+        )
+
+    def _remember_profile_vital(
+        self, user_id: UUID, metric_type: str, recorded_at: datetime, value: float
+    ) -> None:
+        key = (user_id, metric_type)
+        current = self._memory_profile_vitals.get(key)
+        if current is not None and recorded_at < current[0]:
+            if metric_type != "steps" or value <= current[1]:
+                return
+        if metric_type == "steps" and current is not None and recorded_at == current[0]:
+            value = max(value, current[1])
+        self._memory_profile_vitals[key] = (recorded_at, float(value))
 
     def _pat_from_row(self, row: PersonalAccessTokenModel) -> PersonalAccessTokenRecord:
         return PersonalAccessTokenRecord(
@@ -1531,6 +1597,9 @@ class TelemetryRepository:
         source: str = "dexcom_g7",
     ) -> None:
         recorded = ensure_utc(recorded_at)
+        self._remember_profile_glucose(
+            user_id, recorded, int(value_mg_dl), trend_arrow, float(rate_of_change)
+        )
         if user_id == DEFAULT_PROFILE_ID:
             current = self.snapshot.glucose_recorded_at
             if current is None or recorded >= current:
@@ -1578,6 +1647,7 @@ class TelemetryRepository:
         source: str = "galaxy_watch_9",
     ) -> None:
         recorded = ensure_utc(recorded_at)
+        self._remember_profile_vital(user_id, metric_type, recorded, float(value))
         if user_id == DEFAULT_PROFILE_ID:
             if metric_type == "heart_rate":
                 self.snapshot.watch_hr_display = f"{round(value)} bpm"
@@ -1653,6 +1723,18 @@ class TelemetryRepository:
                 "unit": unit[:16],
                 "source": source[:32],
             }
+        for row in sorted(glucose_rows.values(), key=lambda item: item["time"]):
+            self._remember_profile_glucose(
+                user_id,
+                row["time"],
+                int(row["value_mg_dl"]),
+                str(row["trend_arrow"]),
+                float(row["rate_of_change"]),
+            )
+        for row in sorted(vital_rows.values(), key=lambda item: item["time"]):
+            self._remember_profile_vital(
+                user_id, str(row["metric_type"]), row["time"], float(row["value"])
+            )
         if user_id == DEFAULT_PROFILE_ID:
             for row in sorted(glucose_rows.values(), key=lambda item: item["time"]):
                 recorded = row["time"]
@@ -2359,6 +2441,8 @@ class TelemetryRepository:
         self._glucose_points.clear()
         self._meal_ratios.clear()
         self._vital_points.clear()
+        self._memory_profile_glucose.clear()
+        self._memory_profile_vitals.clear()
         self._body_fat_points.clear()
         self._context_points.clear()
         self.snapshot = DashboardSnapshot(

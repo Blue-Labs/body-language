@@ -95,7 +95,9 @@ class VitalSubscriber:
         target_id, domain, unit = target
         value: object = round(observation.payload.value)
         if metric == "steps":
-            value = snap.steps_today()
+            settings = await self.repository.load_device_settings(observation.profile_id)
+            timezone_name = settings.timezone or "America/New_York"
+            value = snap.steps_today(timezone_name)
         await self.hub.broadcast_to_profile(
             observation.profile_id,
             TelemetryPacket(
