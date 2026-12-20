@@ -107,7 +107,7 @@ def test_anatomical_digital_twin_glb_assets_and_live_telemetry_contract() -> Non
         dash = client.get("/")
         assert dash.status_code == 200
         html = dash.text
-        assert '"three/addons/": "https://cdn.jsdelivr.net/npm/three@0.172.0/examples/jsm/"' in html
+        assert '"three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"' in html
         assert 'id="three-twin-viewport"' in html
         assert 'data-biological-sex="male"' in html
         assert 'data-height-cm="180.0"' in html
