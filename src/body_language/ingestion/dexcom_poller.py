@@ -178,7 +178,8 @@ async def publish_glucose_reading(
     recorded = (
         recorded_at.astimezone(UTC) if recorded_at.tzinfo else recorded_at.replace(tzinfo=UTC)
     )
-    current = repository.snapshot.glucose_recorded_at
+    snap = await repository.load_hud_snapshot(profile_id)
+    current = snap.glucose_recorded_at
     is_newest = current is None or recorded >= current
     await repository.record_glucose(
         user_id=profile_id,

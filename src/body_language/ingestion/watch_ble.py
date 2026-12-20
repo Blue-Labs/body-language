@@ -71,8 +71,9 @@ class VitalSubscriber:
             recorded_at=observation.recorded_at,
             source=observation.source,
         )
+        snap = await self.repository.load_hud_snapshot(observation.profile_id)
         if metric in {"blood_pressure_systolic", "blood_pressure_diastolic"}:
-            recorded = self.repository.snapshot.watch_bp_recorded_at
+            recorded = snap.watch_bp_recorded_at
             if recorded != observation.recorded_at:
                 return
             await self.hub.broadcast_to_profile(
@@ -81,7 +82,7 @@ class VitalSubscriber:
                     event_type="telemetry_scalar",
                     target_id="watch-bp-current",
                     domain="blood_pressure",
-                    value=self.repository.snapshot.watch_bp_display,
+                    value=snap.watch_bp_display,
                     unit="mmHg",
                     recorded_at=recorded,
                     extra={"source": observation.source, "device_id": observation.device_id},
@@ -94,7 +95,7 @@ class VitalSubscriber:
         target_id, domain, unit = target
         value: object = round(observation.payload.value)
         if metric == "steps":
-            value = self.repository.snapshot.steps_today()
+            value = snap.steps_today()
         await self.hub.broadcast_to_profile(
             observation.profile_id,
             TelemetryPacket(

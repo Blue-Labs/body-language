@@ -1531,13 +1531,14 @@ class TelemetryRepository:
         source: str = "dexcom_g7",
     ) -> None:
         recorded = ensure_utc(recorded_at)
-        current = self.snapshot.glucose_recorded_at
-        if current is None or recorded >= current:
-            self.snapshot.glucose_display = f"{value_mg_dl} mg/dL {trend_arrow}"
-            self.snapshot.glucose_recorded_at = recorded
-            self.snapshot.glucose_mg_dl = int(value_mg_dl)
-            self.snapshot.glucose_rate_of_change = float(rate_of_change)
-        self._remember_glucose(recorded, int(value_mg_dl))
+        if user_id == DEFAULT_PROFILE_ID:
+            current = self.snapshot.glucose_recorded_at
+            if current is None or recorded >= current:
+                self.snapshot.glucose_display = f"{value_mg_dl} mg/dL {trend_arrow}"
+                self.snapshot.glucose_recorded_at = recorded
+                self.snapshot.glucose_mg_dl = int(value_mg_dl)
+                self.snapshot.glucose_rate_of_change = float(rate_of_change)
+            self._remember_glucose(recorded, int(value_mg_dl))
         if not self.db_available or self._session_factory is None:
             return
         try:
@@ -1652,23 +1653,24 @@ class TelemetryRepository:
                 "unit": unit[:16],
                 "source": source[:32],
             }
-        for row in sorted(glucose_rows.values(), key=lambda item: item["time"]):
-            recorded = row["time"]
-            if recorded >= glucose_cutoff:
-                self._remember_glucose(recorded, int(row["value_mg_dl"]))
-            current = self.snapshot.glucose_recorded_at
-            if current is not None and recorded < current:
-                continue
-            self.snapshot.glucose_display = f"{row['value_mg_dl']} mg/dL {row['trend_arrow']}"
-            self.snapshot.glucose_recorded_at = recorded
-            self.snapshot.glucose_mg_dl = int(row["value_mg_dl"])
-            self.snapshot.glucose_rate_of_change = float(row["rate_of_change"])
-        for row in sorted(vital_rows.values(), key=lambda item: item["time"]):
-            recorded = row["time"]
-            metric_type = str(row["metric_type"])
-            if recorded >= vital_cutoff:
-                self._remember_vital(metric_type, recorded, float(row["value"]))
-            self._project_history_vital(metric_type, float(row["value"]), recorded)
+        if user_id == DEFAULT_PROFILE_ID:
+            for row in sorted(glucose_rows.values(), key=lambda item: item["time"]):
+                recorded = row["time"]
+                if recorded >= glucose_cutoff:
+                    self._remember_glucose(recorded, int(row["value_mg_dl"]))
+                current = self.snapshot.glucose_recorded_at
+                if current is not None and recorded < current:
+                    continue
+                self.snapshot.glucose_display = f"{row['value_mg_dl']} mg/dL {row['trend_arrow']}"
+                self.snapshot.glucose_recorded_at = recorded
+                self.snapshot.glucose_mg_dl = int(row["value_mg_dl"])
+                self.snapshot.glucose_rate_of_change = float(row["rate_of_change"])
+            for row in sorted(vital_rows.values(), key=lambda item: item["time"]):
+                recorded = row["time"]
+                metric_type = str(row["metric_type"])
+                if recorded >= vital_cutoff:
+                    self._remember_vital(metric_type, recorded, float(row["value"]))
+                self._project_history_vital(metric_type, float(row["value"]), recorded)
         if self.db_available and self._session_factory is not None and (glucose_rows or vital_rows):
             try:
                 async with self._session_factory() as session:
