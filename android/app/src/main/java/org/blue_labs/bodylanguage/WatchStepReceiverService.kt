@@ -4,12 +4,14 @@ import android.util.Log
 import com.google.android.gms.wearable.DataEvent
 import com.google.android.gms.wearable.DataEventBuffer
 import com.google.android.gms.wearable.DataMapItem
+import com.google.android.gms.wearable.Wearable
 import com.google.android.gms.wearable.WearableListenerService
 import java.time.Instant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 
 internal class WatchStepReceiverService : WearableListenerService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -18,6 +20,7 @@ internal class WatchStepReceiverService : WearableListenerService() {
         for (event in dataEvents) {
             if (event.type != DataEvent.TYPE_CHANGED) continue
             val path = event.dataItem.uri.path
+            val itemUri = event.dataItem.uri
             val data = DataMapItem.fromDataItem(event.dataItem).dataMap
             if (path == LIVE_STEPS) {
                 if (!data.containsKey("steps_count")) continue
@@ -47,6 +50,13 @@ internal class WatchStepReceiverService : WearableListenerService() {
                         HealthSync(applicationContext).ingestWatchHeartRate(samples)
                     } catch (error: Exception) {
                         Log.w(HealthSync.TAG, "watch heart rate was not stored", error)
+                    }
+                    if (path != LIVE_HEART_RATE) {
+                        try {
+                            Wearable.getDataClient(applicationContext).deleteDataItems(itemUri).await()
+                        } catch (error: Exception) {
+                            Log.w(HealthSync.TAG, "watch heart rate item was not deleted", error)
+                        }
                     }
                 }
             } else if (path == WATCH_STATUS) {
