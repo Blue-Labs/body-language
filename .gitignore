@@ -152,6 +152,7 @@ activemq-data/
 # Environments
 .env
 .envrc
+client_secret*.json
 .venv
 env/
 venv/
@@ -218,3 +219,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Android gateway
+android/.gradle/
+android/local.properties
+android/keystore.properties
+android/**/build/
+*.apk
+*.aab
+*.jks
+*.keystore
