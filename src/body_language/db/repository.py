@@ -1279,13 +1279,22 @@ class TelemetryRepository:
         )
 
     def _remember_profile_vital(
-        self, user_id: UUID, metric_type: str, recorded_at: datetime, value: float
+        self,
+        user_id: UUID,
+        metric_type: str,
+        recorded_at: datetime,
+        value: float,
+        timezone_name: str = "America/New_York",
     ) -> None:
         key = (user_id, metric_type)
         current = self._memory_profile_vitals.get(key)
         if metric_type == "steps" and current is not None:
-            current_day = current[0].astimezone(UTC).date()
-            new_day = recorded_at.astimezone(UTC).date()
+            try:
+                zone = ZoneInfo(timezone_name)
+            except Exception:
+                zone = ZoneInfo("America/New_York")
+            current_day = current[0].astimezone(zone).date()
+            new_day = recorded_at.astimezone(zone).date()
             if new_day < current_day:
                 return
             if new_day == current_day and value < current[1]:
@@ -1669,7 +1678,9 @@ class TelemetryRepository:
         source: str = "galaxy_watch_9",
     ) -> None:
         recorded = ensure_utc(recorded_at)
-        self._remember_profile_vital(user_id, metric_type, recorded, float(value))
+        settings = await self.load_device_settings(user_id)
+        timezone_name = settings.timezone or "America/New_York"
+        self._remember_profile_vital(user_id, metric_type, recorded, float(value), timezone_name)
         if user_id == DEFAULT_PROFILE_ID:
             if metric_type == "heart_rate":
                 self.snapshot.watch_hr_display = f"{round(value)} bpm"
@@ -1753,9 +1764,15 @@ class TelemetryRepository:
                 str(row["trend_arrow"]),
                 float(row["rate_of_change"]),
             )
+        settings = await self.load_device_settings(user_id)
+        timezone_name = settings.timezone or "America/New_York"
         for row in sorted(vital_rows.values(), key=lambda item: item["time"]):
             self._remember_profile_vital(
-                user_id, str(row["metric_type"]), row["time"], float(row["value"])
+                user_id,
+                str(row["metric_type"]),
+                row["time"],
+                float(row["value"]),
+                timezone_name,
             )
         if user_id == DEFAULT_PROFILE_ID:
             for row in sorted(glucose_rows.values(), key=lambda item: item["time"]):
