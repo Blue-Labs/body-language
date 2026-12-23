@@ -442,6 +442,13 @@ class TelemetryRepository:
             STEP_SOURCE_PRIORITY.get(source, 0) < STEP_SOURCE_PRIORITY.get(current[1], 0)
         ):
             return
+        if metric_type == "spo2" and oxygen_interval is None:
+            if current is not None and current[2] is not None:
+                return
+            samsung = self._memory_samsung_points(user_id, recorded_at - timedelta(days=1))
+            existing_samsung = samsung.get(recorded_at)
+            if existing_samsung is not None and existing_samsung[2] is not None:
+                return
         self._vital_points[key] = (float(value), source, oxygen_interval)
         newest = max(key[2] for key in self._vital_points)
         cutoff = newest - _VITAL_MEMORY_RETENTION
@@ -2057,13 +2064,24 @@ class TelemetryRepository:
     def _memory_samsung_points(
         self, user_id: UUID, since: datetime
     ) -> dict[datetime, tuple[float, str, OxygenInterval | None]]:
-        return {
-            point.recorded_at: (point.value, SAMSUNG_OXYGEN_SOURCE, point.oxygen_interval)
-            for (profile, _), record in self._memory_samsung_oxygen.items()
-            if profile == user_id
-            for point in record.intervals
-            if point.oxygen_interval.end >= since
-        }
+        points: dict[datetime, tuple[float, str, OxygenInterval | None]] = {}
+        for (profile, _), record in self._memory_samsung_oxygen.items():
+            if profile != user_id:
+                continue
+            for point in record.intervals:
+                if point.oxygen_interval.end < since:
+                    continue
+                existing = self._vital_points.get((user_id, "spo2", point.recorded_at))
+                if (
+                    existing is not None
+                    and existing[1] != SAMSUNG_OXYGEN_SOURCE
+                    and existing[2] is None
+                ):
+                    continue
+                points[point.recorded_at] = (
+                    point.value, SAMSUNG_OXYGEN_SOURCE, point.oxygen_interval
+                )
+        return points
 
     def _refresh_samsung_oxygen_projection(self, user_id: UUID, latest: Any) -> None:
         key = (user_id, "spo2")
@@ -2621,6 +2639,13 @@ class TelemetryRepository:
             current = merged.get(recorded_at)
             if metric_type == "steps" and current is not None and (
                 STEP_SOURCE_PRIORITY.get(source, 0) < STEP_SOURCE_PRIORITY.get(current[1], 0)
+            ):
+                continue
+            if (
+                metric_type == "spo2"
+                and current is not None
+                and interval is None
+                and (current[2] is not None or recorded_at in samsung_times)
             ):
                 continue
             merged[recorded_at] = (value, source, interval)

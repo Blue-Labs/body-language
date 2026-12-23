@@ -83,3 +83,28 @@ async def test_samsung_source_uid_is_scoped_to_each_profile_and_not_to_measureme
     await repo.reconcile_samsung_oxygen(DEFAULT_PROFILE_ID, [tombstone])
     assert await repo.load_oxygen_samples(DEFAULT_PROFILE_ID, old) == []
     assert len(await repo.load_oxygen_samples(other, old)) == 1
+
+
+@pytest.mark.asyncio
+async def test_spot_spo2_cannot_hide_samsung_interval_in_memory() -> None:
+    repo = TelemetryRepository()
+    now = datetime.now(UTC).replace(microsecond=0)
+    midpoint = now - timedelta(minutes=20)
+    record = SamsungOxygenRecord.model_validate({
+        "uid": "sleep-interval", "changed_at": now, "intervals": [_point(midpoint, 93)],
+    })
+    assert await repo.reconcile_samsung_oxygen(DEFAULT_PROFILE_ID, [record]) == 1
+    await repo.record_vital(
+        DEFAULT_PROFILE_ID, "spo2", 99.0, "%", midpoint, source="galaxy_watch_9"
+    )
+    await repo.record_history_batch(
+        DEFAULT_PROFILE_ID,
+        glucose=[],
+        vitals=[(midpoint, "spo2", 98.0, "%", "s26_ultra")],
+    )
+    samples = await repo.load_oxygen_samples(DEFAULT_PROFILE_ID, midpoint - timedelta(minutes=1))
+    assert len(samples) == 1
+    recorded_at, value, interval = samples[0]
+    assert recorded_at == midpoint
+    assert value == 93.0
+    assert interval is not None
