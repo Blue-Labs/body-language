@@ -590,3 +590,31 @@ def test_floor_tunable_updates_the_chart_and_is_restored() -> None:
                 "/api/v1/tunables",
                 json={"key": "glucose.chart_floor_mg_dl", "value": original},
             )
+
+
+@pytest.mark.asyncio
+async def test_saved_meals_do_not_leak_onto_another_profiles_chart() -> None:
+    repo = TelemetryRepository()
+    other_id = uuid4()
+    recorded = datetime.now(UTC).replace(microsecond=0)
+    meal = MealAnalysisResult(
+        recorded_at=recorded,
+        classification="FOOD_PHOTO",
+        ai_model_used="gemini-test",
+        items=[
+            MealItemBreakdown(
+                name="Toast",
+                estimated_grams=40.0,
+                calories=120,
+                carbs_g=22.0,
+                protein_g=4.0,
+                fat_g=1.5,
+            )
+        ],
+    )
+    await repo.save_meal(other_id, meal)
+    since = recorded - timedelta(hours=1)
+    owner_meals = await repo.load_chart_meals(DEFAULT_PROFILE_ID, since)
+    other_meals = await repo.load_chart_meals(other_id, since)
+    assert all(item.meal_id != meal.meal_id for item in owner_meals)
+    assert any(item.meal_id == meal.meal_id for item in other_meals)

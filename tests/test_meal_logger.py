@@ -2,6 +2,7 @@
 
 from fastapi.testclient import TestClient
 
+from body_language.auth.session import RollingSessionManager
 from body_language.main import create_app
 from body_language.services.meal_gemini import (
     SYSTEM_PROMPT,
@@ -17,7 +18,11 @@ from body_language.services.meal_memory import (
     format_pantry_prompt,
     scale_item_quantity,
 )
-from body_language.services.meal_vision import MealItemBreakdown, glycemic_load_band
+from body_language.services.meal_vision import (
+    MealAnalysisResult,
+    MealItemBreakdown,
+    glycemic_load_band,
+)
 
 TINY_PNG = (
     "data:image/png;base64,"
@@ -185,6 +190,7 @@ def test_meal_conversation_asks_about_butter_then_saves() -> None:
         photo = client.get(f"/api/v1/meals/{meal_id}/photo")
         assert photo.status_code == 200
         assert photo.headers["content-type"].startswith("image/")
+        assert photo.headers["x-content-type-options"] == "nosniff"
         assert photo.content.startswith(b"\x89PNG")
         chart = client.get("/api/v1/glucose/chart").json()
         logged = next(meal for meal in chart["meals"] if meal["meal_id"] == meal_id)
@@ -242,6 +248,7 @@ def test_decode_meal_image_reads_png_payload() -> None:
     assert mime == "image/png"
     assert raw.startswith(b"\x89PNG")
     assert decode_meal_image("not-an-image") is None
+    assert decode_meal_image("bm90LWFuLWltYWdl") is None
 
 
 def test_missing_meal_photo_returns_404() -> None:
@@ -505,3 +512,118 @@ def test_account_and_meal_logger_render_memory_and_quick_edit_controls() -> None
         assert 'id="meal-usual-section"' in html
         assert 'id="meal-staple-row"' in html
         assert 'id="meal-staple-select"' in html
+
+
+def test_swap_group_ignores_substring_false_positives() -> None:
+    veggies = MealItemBreakdown(
+        name="Steamed veggies",
+        estimated_grams=80.0,
+        calories=30,
+        carbs_g=6.0,
+        protein_g=2.0,
+        fat_g=0.2,
+        category="vegetable",
+    )
+    salmon = MealItemBreakdown(
+        name="Broiled salmon",
+        estimated_grams=120.0,
+        calories=250,
+        carbs_g=0.0,
+        protein_g=28.0,
+        fat_g=14.0,
+        category="protein",
+    )
+    eggplant = MealItemBreakdown(
+        name="Eggplant parmesan",
+        estimated_grams=150.0,
+        calories=180,
+        carbs_g=12.0,
+        protein_g=8.0,
+        fat_g=10.0,
+    )
+    assert detect_swap_group(veggies) is None
+    assert detect_swap_group(salmon) is None
+    assert detect_swap_group(eggplant) is None
+    assert detect_swap_group({"name": "Large eggs"}) == "egg"
+
+
+def test_mixed_item_glycemic_loads_keep_the_meal_level_estimate() -> None:
+    meal = MealAnalysisResult(
+        classification="FOOD_PHOTO",
+        ai_model_used="gemini-test",
+        glycemic_load=32.0,
+        items=[
+            MealItemBreakdown(
+                name="Rice",
+                estimated_grams=150.0,
+                calories=200,
+                carbs_g=45.0,
+                protein_g=4.0,
+                fat_g=0.4,
+            ),
+            MealItemBreakdown(
+                name="Swiss cheese",
+                estimated_grams=28.0,
+                calories=80,
+                carbs_g=0.4,
+                protein_g=6.0,
+                fat_g=6.0,
+                glycemic_load=0.0,
+                category="cheese",
+            ),
+        ],
+    )
+    assert meal.glycemic_guidance()["glycemic_load"] == 32.0
+    assert meal.glycemic_guidance()["glycemic_load_band"] == "high"
+
+
+def test_shared_viewer_cannot_mutate_another_users_meal() -> None:
+    app = create_app()
+    app.state.gemini_meals = FakeGeminiMeals()
+    with TestClient(app) as owner:
+        created = owner.post(
+            "/api/v1/profile/shares",
+            json={"email": "viewer.meal@example.com", "display_name": "Viewer Meal"},
+        )
+        assert created.status_code == 200
+        started = owner.post("/api/v1/meals/start", json={"image_b64": TINY_PNG})
+        assert started.status_code == 200
+        meal_id = started.json()["meal_id"]
+
+    viewer = next(
+        user
+        for user in app.state.repository._memory_users.values()
+        if user.email == "viewer.meal@example.com"
+    )
+    token, _claims = app.state.session_manager.issue_token(
+        user_id=viewer.id,
+        email=viewer.email,
+        display_name=viewer.display_name,
+        auth_method="google_oauth2",
+        is_app_owner=False,
+        ttl_days=7,
+    )
+    with TestClient(app) as viewer_client:
+        viewer_client.cookies.clear()
+        viewer_client.cookies.set(RollingSessionManager.COOKIE_NAME, token)
+        reply = viewer_client.post(
+            f"/api/v1/meals/{meal_id}/reply",
+            json={"text": "A tablespoon"},
+        )
+        save = viewer_client.post(f"/api/v1/meals/{meal_id}/save")
+        edit = viewer_client.patch(
+            f"/api/v1/meals/{meal_id}/items",
+            json={"index": 0, "quantity": 2.0},
+        )
+        portion = viewer_client.patch(
+            f"/api/v1/meals/{meal_id}/portion",
+            json={"consumed_ratio": 0.5},
+        )
+        if app.state.auth_enforced:
+            assert reply.status_code == 404
+            assert save.status_code == 404
+            assert edit.status_code == 404
+            assert portion.status_code == 404
+        else:
+            assert reply.status_code == 200
+            assert save.status_code == 200
