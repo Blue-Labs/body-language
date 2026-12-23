@@ -1771,9 +1771,12 @@ class TelemetryRepository:
                             "samsung_oxygen_uid": None,
                         },
                         where=(
-                            _step_source_priority(TelemetryVitalModel.source)
-                            <= STEP_SOURCE_PRIORITY.get(source, 0)
-                            if metric_type == "steps" else None
+                            (
+                                _step_source_priority(TelemetryVitalModel.source)
+                                <= STEP_SOURCE_PRIORITY.get(source, 0)
+                            )
+                            if metric_type == "steps"
+                            else TelemetryVitalModel.samsung_oxygen_uid.is_(None)
                         ),
                     )
                 )
@@ -1915,10 +1918,7 @@ class TelemetryRepository:
                                     _step_source_priority(vital_stmt.excluded.source)
                                     >= _step_source_priority(TelemetryVitalModel.source),
                                 )
-                                & or_(
-                                    vital_stmt.excluded.source != SAMSUNG_OXYGEN_SOURCE,
-                                    TelemetryVitalModel.samsung_oxygen_uid.is_(None),
-                                )
+                                & TelemetryVitalModel.samsung_oxygen_uid.is_(None)
                             ),
                         )
                         await session.execute(vital_stmt)
@@ -1970,6 +1970,7 @@ class TelemetryRepository:
                     )
                 )
                 points = sorted(record.intervals, key=lambda point: point.recorded_at)
+                stored_points = 0
                 for chunk_start in range(0, len(points), 400):
                     store = pg_insert(vital).values([
                         {
@@ -1984,22 +1985,29 @@ class TelemetryRepository:
                         }
                         for point in points[chunk_start:chunk_start + 400]
                     ])
-                    await session.execute(
-                        store.on_conflict_do_update(
-                            index_elements=["time", "user_id", "metric_type"],
-                            set_={
-                                "value": store.excluded.value,
-                                "oxygen_interval": store.excluded.oxygen_interval,
-                                "samsung_oxygen_uid": uid,
-                            },
-                            # Attach a UID to matching legacy Samsung rows, but never overwrite spots.
-                            where=(
-                                (vital.source == SAMSUNG_OXYGEN_SOURCE)
-                                & vital.samsung_oxygen_uid.is_(None)
-                            ),
+                    written = (
+                        await session.execute(
+                            store.on_conflict_do_update(
+                                index_elements=["time", "user_id", "metric_type"],
+                                set_={
+                                    "value": store.excluded.value,
+                                    "oxygen_interval": store.excluded.oxygen_interval,
+                                    "samsung_oxygen_uid": uid,
+                                    "source": SAMSUNG_OXYGEN_SOURCE,
+                                },
+                                # Keep Health Connect spots; refresh this UID or adopt a legacy Samsung row.
+                                where=(
+                                    (vital.samsung_oxygen_uid == uid)
+                                    | (
+                                        (vital.source == SAMSUNG_OXYGEN_SOURCE)
+                                        & vital.samsung_oxygen_uid.is_(None)
+                                    )
+                                ),
+                            ).returning(vital.time)
                         )
-                    )
-                ingested += len(record.intervals)
+                    ).all()
+                    stored_points += len(written)
+                ingested += stored_points
             latest = (await session.execute(
                 select(vital.time, vital.value, vital.source)
                 .where(vital.user_id == user_id, vital.metric_type == "spo2")
@@ -2022,8 +2030,9 @@ class TelemetryRepository:
             previous = self._memory_samsung_oxygen.get(key)
             if previous is not None and record.revision < previous.revision:
                 continue
+            stale_points = [] if previous is None else previous.intervals
             self._memory_samsung_oxygen[key] = record
-            for point in record.intervals:
+            for point in [*stale_points, *record.intervals]:
                 legacy_key = (user_id, "spo2", point.recorded_at)
                 legacy = self._vital_points.get(legacy_key)
                 if legacy is not None and legacy[1] == SAMSUNG_OXYGEN_SOURCE:
@@ -2053,7 +2062,7 @@ class TelemetryRepository:
             for (profile, _), record in self._memory_samsung_oxygen.items()
             if profile == user_id
             for point in record.intervals
-            if point.recorded_at >= since
+            if point.oxygen_interval.end >= since
         }
 
     def _refresh_samsung_oxygen_projection(self, user_id: UUID, latest: Any) -> None:
@@ -2567,6 +2576,7 @@ class TelemetryRepository:
         since_utc = ensure_utc(since)
         merged = self._memory_samsung_points(user_id, since_utc) if metric_type == "spo2" else {}
         samsung_times = set(merged)
+        load_since = since_utc - timedelta(days=1) if metric_type == "spo2" else since_utc
         if self.db_available and self._session_factory is not None:
             try:
                 async with self._session_factory() as session:
@@ -2582,22 +2592,29 @@ class TelemetryRepository:
                             .where(
                                 TelemetryVitalModel.user_id == user_id,
                                 TelemetryVitalModel.metric_type == metric_type,
-                                TelemetryVitalModel.time >= since_utc,
+                                TelemetryVitalModel.time >= load_since,
                             )
                             .order_by(TelemetryVitalModel.time.asc())
                         )
                     ).all()
                     for recorded_at, value, source, interval, uid in rows:
-                        merged[ensure_utc(recorded_at)] = (
-                            float(value), source,
-                            OxygenInterval.model_validate(interval) if interval is not None else None,
+                        recorded = ensure_utc(recorded_at)
+                        parsed = (
+                            OxygenInterval.model_validate(interval) if interval is not None else None
                         )
+                        if recorded < since_utc and (parsed is None or parsed.end < since_utc):
+                            continue
+                        merged[recorded] = (float(value), source, parsed)
                         if uid is not None:
-                            samsung_times.add(ensure_utc(recorded_at))
+                            samsung_times.add(recorded)
             except Exception:
                 pass
         for (profile, metric, recorded_at), (value, source, interval) in self._vital_points.items():
-            if profile != user_id or metric != metric_type or recorded_at < since_utc:
+            if profile != user_id or metric != metric_type:
+                continue
+            if recorded_at < since_utc and (
+                interval is None or interval.end < since_utc
+            ):
                 continue
             if source == SAMSUNG_OXYGEN_SOURCE and recorded_at in samsung_times:
                 continue
@@ -2686,6 +2703,11 @@ class TelemetryRepository:
             while len(self._memory_meal_images) > 32:
                 oldest_id = next(iter(self._memory_meal_images))
                 del self._memory_meal_images[oldest_id]
+                stale = self._memory_meals.get(oldest_id)
+                if stale is not None and not self.db_available:
+                    self._memory_meals[oldest_id] = stale.model_copy(
+                        update={"has_image": False, "image_mime": None}
+                    )
             kept_image = True
         elif existing is not None and existing.has_image:
             kept_image = True
@@ -2710,8 +2732,7 @@ class TelemetryRepository:
                 or ("image/jpeg" if kept_image else None)
             ),
         )
-        if user_id == DEFAULT_PROFILE_ID or not self.db_available:
-            self._memory_meals[meal.meal_id] = stored
+        self._memory_meals[meal.meal_id] = stored
         if not self.db_available or self._session_factory is None:
             return
         try:
@@ -3033,10 +3054,13 @@ class TelemetryRepository:
                 m_stmt = delete(MealModel).where(MealModel.recorded_at <= cutoff)
                 counts["meals"] = (await session.execute(m_stmt)).rowcount or 0
 
-                # 6. Samsung oxygen revision tombstones
+                # 6. Samsung oxygen revision tombstones whose intervals are gone
                 if source_filter is None or source_filter == SAMSUNG_OXYGEN_SOURCE:
+                    remaining_uids = select(TelemetryVitalModel.samsung_oxygen_uid).where(
+                        TelemetryVitalModel.samsung_oxygen_uid.is_not(None)
+                    )
                     r_stmt = delete(SamsungOxygenRevisionModel).where(
-                        SamsungOxygenRevisionModel.changed_at <= cutoff
+                        SamsungOxygenRevisionModel.uid.not_in(remaining_uids)
                     )
                     counts["samsung_oxygen_revisions"] = (
                         await session.execute(r_stmt)

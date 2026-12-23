@@ -657,7 +657,15 @@ def _window_samples(
     end: datetime,
     interval_minutes: int,
 ) -> list[TimedSample]:
-    windowed = [sample for sample in samples if start <= sample.recorded_at <= end]
+    windowed = [
+        sample
+        for sample in samples
+        if (
+            sample.oxygen_interval.start <= end and sample.oxygen_interval.end >= start
+            if sample.oxygen_interval is not None
+            else start <= sample.recorded_at <= end
+        )
+    ]
     points = _bucket(
         [sample for sample in windowed if sample.oxygen_interval is None], interval_minutes
     )
