@@ -7,10 +7,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from body_language.core.glucose_chart import (
+    ChartMeal,
     GlucoseSample,
     build_glucose_chart,
     chart_json,
+    chart_meal_from_record,
     default_glucose_settings,
+    meal_history_since,
     settings_from_tunables,
 )
 from body_language.db.repository import DEFAULT_PROFILE_ID, TelemetryRepository
@@ -52,6 +55,33 @@ def _at(hour: int, minute: int, day: int = 11, value: int = 90) -> GlucoseSample
     return GlucoseSample(
         recorded_at=datetime(2026, 11, day, hour, minute, tzinfo=UTC),
         value_mg_dl=value,
+    )
+
+
+def _meal(hour: int, minute: int, calories: int, day: int = 11) -> ChartMeal:
+    return ChartMeal(
+        meal_id=uuid4(),
+        recorded_at=datetime(2026, 11, day, hour, minute, tzinfo=UTC),
+        calories=calories,
+    )
+
+
+def _meal_chart(
+    meals: list[ChartMeal],
+    *,
+    now: datetime = NOW,
+    chart_hours: int | None = None,
+):
+    return build_glucose_chart(
+        samples=[GlucoseSample(recorded_at=now, value_mg_dl=96)],
+        meal_times=[],
+        meals=meals,
+        birth_date=date(1986, 11, 11),
+        glycemic_status="normal",
+        timezone_name=ZONE,
+        settings=default_glucose_settings(),
+        now=now,
+        chart_hours=chart_hours,
     )
 
 
@@ -254,6 +284,119 @@ def test_prediabetes_normal_fasting_span_is_marked_green_and_stays_out_of_tir() 
     assert _chart([_at(11, 0, value=90)], status="diabetic").dots[0].marker == "in_range"
 
 
+def test_chart_meals_scale_macros_and_keep_the_photo_url() -> None:
+    meal_id = uuid4()
+    meal_at = datetime(2026, 11, 11, 12, 0, tzinfo=UTC)
+    meal = chart_meal_from_record(
+        meal_id=meal_id,
+        recorded_at=meal_at,
+        has_image=True,
+        classification="FOOD_PHOTO",
+        consumed_ratio=0.5,
+        base_calories=400,
+        base_carbs_g=40,
+        base_protein_g=20,
+        base_fat_g=10,
+        items_breakdown=[
+            {
+                "name": "Toast",
+                "estimated_grams": 60,
+                "calories": 400,
+                "carbs_g": 40,
+                "protein_g": 20,
+                "fat_g": 10,
+                "included": True,
+            }
+        ],
+        notes="Half the plate",
+        glycemic_guidance={
+            "glycemic_load": 16.0,
+            "glycemic_load_band": "medium",
+            "ingest_order": ["Butter", "Toast"],
+            "elevated_glucose_hours": 2.5,
+            "glycemic_summary": "Butter first can slow the toast starch.",
+        },
+    )
+    chart = build_glucose_chart(
+        samples=[_at(12, 30, value=120)],
+        meal_times=[],
+        meals=[meal],
+        birth_date=date(1986, 11, 11),
+        glycemic_status="normal",
+        timezone_name=ZONE,
+        settings=default_glucose_settings(),
+        now=NOW,
+    )
+    assert chart.dots[0].context == "postprandial"
+    assert len(chart.meals) == 1
+    assert chart.meals[0].calories == 200
+    assert chart.meals[0].carbs_g == 20
+    assert chart.meals[0].image_url == f"/api/v1/meals/{meal_id}/photo"
+    assert chart.meals[0].ingest_order == ["Butter", "Toast"]
+    assert chart.calories_today == 200
+    assert [(balloon.recorded_at, balloon.calories) for balloon in chart.calorie_balloons] == [
+        (meal_at, 200),
+    ]
+
+
+def test_meal_chips_show_the_running_daily_calorie_total() -> None:
+    breakfast = _meal(13, 0, 450)
+    lunch = _meal(16, 30, 700)
+    chart = _meal_chart([breakfast, lunch], now=datetime(2026, 11, 11, 18, 0, tzinfo=UTC))
+    assert [(balloon.recorded_at, balloon.calories) for balloon in chart.calorie_balloons] == [
+        (breakfast.recorded_at, 450),
+        (lunch.recorded_at, 1150),
+    ]
+    assert chart.calories_today == 1150
+
+
+def test_short_window_running_total_includes_an_earlier_meal() -> None:
+    breakfast = _meal(9, 0, 450)
+    lunch = _meal(16, 0, 700)
+    now = datetime(2026, 11, 11, 18, 0, tzinfo=UTC)
+    chart = _meal_chart([breakfast, lunch], now=now, chart_hours=6)
+    assert [meal.recorded_at for meal in chart.meals] == [lunch.recorded_at]
+    assert [(balloon.recorded_at, balloon.calories) for balloon in chart.calorie_balloons] == [
+        (lunch.recorded_at, 1150),
+    ]
+
+
+def test_calorie_totals_reset_at_local_midnight() -> None:
+    dinner = _meal(23, 0, 800, day=10)
+    breakfast = _meal(13, 0, 450)
+    chart = _meal_chart([dinner, breakfast])
+    assert [(balloon.recorded_at, balloon.calories) for balloon in chart.calorie_balloons] == [
+        (dinner.recorded_at, 800),
+        (breakfast.recorded_at, 450),
+    ]
+    assert chart.calories_today == 450
+
+
+def test_week_chart_pins_daily_calorie_totals_to_midnight() -> None:
+    yesterday = _meal(16, 0, 600, day=10)
+    today = _meal(13, 0, 450)
+    chart = _meal_chart([yesterday, today], chart_hours=168)
+    assert chart.axis == "date"
+    assert [(balloon.recorded_at, balloon.calories) for balloon in chart.calorie_balloons] == [
+        (datetime(2026, 11, 11, 5, 0, tzinfo=UTC), 600),
+        (NOW, 450),
+    ]
+    assert chart.calories_today == 450
+
+
+def test_calories_today_ignores_yesterday() -> None:
+    chart = _meal_chart([_meal(23, 0, 800, day=10), _meal(13, 0, 450)])
+    assert chart.calories_today == 450
+    empty = _chart([])
+    assert empty.calories_today == 0
+    assert empty.calorie_balloons == []
+
+
+def test_meal_history_starts_at_local_midnight_of_the_window() -> None:
+    window_start = datetime(2026, 11, 11, 9, 0, tzinfo=UTC)
+    assert meal_history_since(window_start, ZONE) == datetime(2026, 11, 11, 5, 0, tzinfo=UTC)
+
+
 def test_chart_json_escapes_postprandial_marker_for_script_tags() -> None:
     payload = chart_json(_chart([]))
     assert "<" not in payload
@@ -273,6 +416,8 @@ def test_dashboard_renders_chart_and_glycemic_status_choices() -> None:
         html = client.get("/").text
         assert 'id="glucose-chart"' in html
         assert 'id="glucose-chart-data"' in html
+        assert "Calories today" in html
+        assert 'data-telemetry-id="glucose-calories-today"' in html
         assert 'id="profile-birth-date"' in html
         assert 'id="profile-glycemic-status"' in html
         assert ">Normal</option>" in html

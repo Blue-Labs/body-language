@@ -112,6 +112,9 @@ def test_chart_detail_page_and_api_honor_query_params() -> None:
         assert page.status_code == 200
         html = page.text
         assert "Glucose // David" in html
+        assert 'data-interactive-meals="true"' in html
+        assert "Calories today" in html
+        assert 'data-telemetry-id="glucose-calories-today"' in html
         assert 'data-period="1hr"' in html
         assert 'data-period="6hr"' in html
         assert 'data-period="1yr"' in html
