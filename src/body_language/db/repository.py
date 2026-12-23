@@ -8,7 +8,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
 from pydantic import Field, PrivateAttr
-from sqlalchemy import case, delete, or_, select, text, update
+from sqlalchemy import and_, case, delete, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import defer
@@ -1738,6 +1738,58 @@ class TelemetryRepository:
         recorded = ensure_utc(recorded_at)
         settings = await self.load_device_settings(user_id)
         timezone_name = settings.timezone or "America/New_York"
+        wrote_db = False
+        if (
+            metric_type == "spo2"
+            and self.db_available
+            and self._session_factory is not None
+        ):
+            try:
+                async with self._session_factory() as session:
+                    stmt = (
+                        pg_insert(TelemetryVitalModel)
+                        .values(
+                            time=recorded,
+                            user_id=user_id,
+                            metric_type=metric_type,
+                            value=value,
+                            unit=unit,
+                            source=source,
+                        )
+                        .on_conflict_do_update(
+                            index_elements=["time", "user_id", "metric_type"],
+                            set_={
+                                "value": value,
+                                "unit": unit,
+                                "source": source,
+                                "oxygen_interval": None,
+                                "samsung_oxygen_uid": None,
+                            },
+                            where=and_(
+                                TelemetryVitalModel.samsung_oxygen_uid.is_(None),
+                                TelemetryVitalModel.oxygen_interval.is_(None),
+                            ),
+                        )
+                    )
+                    await session.execute(stmt)
+                    stored = (
+                        await session.execute(
+                            select(
+                                TelemetryVitalModel.samsung_oxygen_uid,
+                                TelemetryVitalModel.oxygen_interval,
+                            ).where(
+                                TelemetryVitalModel.user_id == user_id,
+                                TelemetryVitalModel.metric_type == "spo2",
+                                TelemetryVitalModel.time == recorded,
+                            )
+                        )
+                    ).one_or_none()
+                    await session.commit()
+                    wrote_db = True
+                    if stored is not None and (stored[0] is not None or stored[1] is not None):
+                        return
+            except Exception:
+                wrote_db = False
         self._remember_profile_vital(user_id, metric_type, recorded, float(value), timezone_name, source)
         if metric_type in {"steps", "spo2"}:
             self._remember_vital(metric_type, recorded, value, source=source, user_id=user_id)
@@ -1754,7 +1806,7 @@ class TelemetryRepository:
                 self._note_blood_pressure(metric_type, value, recorded)
             self._projected_at[metric_type] = recorded
 
-        if not self.db_available or self._session_factory is None:
+        if wrote_db or not self.db_available or self._session_factory is None:
             return
         try:
             async with self._session_factory() as session:
@@ -1783,7 +1835,10 @@ class TelemetryRepository:
                                 <= STEP_SOURCE_PRIORITY.get(source, 0)
                             )
                             if metric_type == "steps"
-                            else TelemetryVitalModel.samsung_oxygen_uid.is_(None)
+                            else and_(
+                                TelemetryVitalModel.samsung_oxygen_uid.is_(None),
+                                TelemetryVitalModel.oxygen_interval.is_(None),
+                            )
                         ),
                     )
                 )
@@ -1925,10 +1980,57 @@ class TelemetryRepository:
                                     _step_source_priority(vital_stmt.excluded.source)
                                     >= _step_source_priority(TelemetryVitalModel.source),
                                 )
-                                & TelemetryVitalModel.samsung_oxygen_uid.is_(None)
+                                & or_(
+                                    vital_stmt.excluded.metric_type != "spo2",
+                                    and_(
+                                        TelemetryVitalModel.samsung_oxygen_uid.is_(None),
+                                        or_(
+                                            vital_stmt.excluded.oxygen_interval.is_not(None),
+                                            TelemetryVitalModel.oxygen_interval.is_(None),
+                                        ),
+                                    ),
+                                )
                             ),
                         )
                         await session.execute(vital_stmt)
+                        dropped_spo2 = False
+                        for row in vital_rows.values():
+                            if str(row["metric_type"]) != "spo2" or row["oxygen_interval"] is not None:
+                                continue
+                            stored = (
+                                await session.execute(
+                                    select(
+                                        TelemetryVitalModel.samsung_oxygen_uid,
+                                        TelemetryVitalModel.oxygen_interval,
+                                    ).where(
+                                        TelemetryVitalModel.user_id == user_id,
+                                        TelemetryVitalModel.metric_type == "spo2",
+                                        TelemetryVitalModel.time == row["time"],
+                                    )
+                                )
+                            ).one_or_none()
+                            if stored is None or (stored[0] is None and stored[1] is None):
+                                continue
+                            key = (user_id, "spo2", row["time"])
+                            cached = self._vital_points.get(key)
+                            if cached is not None and cached[2] is None:
+                                del self._vital_points[key]
+                            dropped_spo2 = True
+                        if dropped_spo2:
+                            latest = (await session.execute(
+                                select(
+                                    TelemetryVitalModel.time,
+                                    TelemetryVitalModel.value,
+                                    TelemetryVitalModel.source,
+                                )
+                                .where(
+                                    TelemetryVitalModel.user_id == user_id,
+                                    TelemetryVitalModel.metric_type == "spo2",
+                                )
+                                .order_by(TelemetryVitalModel.time.desc())
+                                .limit(1)
+                            )).one_or_none()
+                            self._refresh_samsung_oxygen_projection(user_id, latest)
                     await session.commit()
             except Exception:
                 if oxygen_intervals:
@@ -3080,14 +3182,21 @@ class TelemetryRepository:
                 m_stmt = delete(MealModel).where(MealModel.recorded_at <= cutoff)
                 counts["meals"] = (await session.execute(m_stmt)).rowcount or 0
 
-                # 6. Drop upsert revisions whose intervals are gone; keep deletion tombstones
+                # 6. Drop old upsert revisions whose intervals are gone; keep tombstones
                 if source_filter is None or source_filter == SAMSUNG_OXYGEN_SOURCE:
-                    remaining_uids = select(TelemetryVitalModel.samsung_oxygen_uid).where(
-                        TelemetryVitalModel.samsung_oxygen_uid.is_not(None)
+                    remaining_interval = (
+                        select(TelemetryVitalModel.time)
+                        .where(
+                            TelemetryVitalModel.user_id == SamsungOxygenRevisionModel.user_id,
+                            TelemetryVitalModel.samsung_oxygen_uid
+                            == SamsungOxygenRevisionModel.uid,
+                        )
+                        .exists()
                     )
                     r_stmt = delete(SamsungOxygenRevisionModel).where(
                         SamsungOxygenRevisionModel.deleted.is_(False),
-                        SamsungOxygenRevisionModel.uid.not_in(remaining_uids),
+                        SamsungOxygenRevisionModel.changed_at <= cutoff,
+                        ~remaining_interval,
                     )
                     counts["samsung_oxygen_revisions"] = (
                         await session.execute(r_stmt)
