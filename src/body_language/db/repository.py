@@ -3054,13 +3054,14 @@ class TelemetryRepository:
                 m_stmt = delete(MealModel).where(MealModel.recorded_at <= cutoff)
                 counts["meals"] = (await session.execute(m_stmt)).rowcount or 0
 
-                # 6. Samsung oxygen revision tombstones whose intervals are gone
+                # 6. Drop upsert revisions whose intervals are gone; keep deletion tombstones
                 if source_filter is None or source_filter == SAMSUNG_OXYGEN_SOURCE:
                     remaining_uids = select(TelemetryVitalModel.samsung_oxygen_uid).where(
                         TelemetryVitalModel.samsung_oxygen_uid.is_not(None)
                     )
                     r_stmt = delete(SamsungOxygenRevisionModel).where(
-                        SamsungOxygenRevisionModel.uid.not_in(remaining_uids)
+                        SamsungOxygenRevisionModel.deleted.is_(False),
+                        SamsungOxygenRevisionModel.uid.not_in(remaining_uids),
                     )
                     counts["samsung_oxygen_revisions"] = (
                         await session.execute(r_stmt)
