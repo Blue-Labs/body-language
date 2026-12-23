@@ -1997,6 +1997,7 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
         msg = "Loaded from your usual meal. Adjust any item below, then tap Save meal."
         conversation = MealConversation(
             meal=meal,
+            owner_user_id=user_id,
             image_b64="",
             mime_type="image/jpeg",
             turns=[MealChatTurn(role="assistant", text=msg)],
@@ -2039,6 +2040,7 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
             )
             conversation = MealConversation(
                 meal=meal,
+                owner_user_id=session_user_id(request),
                 image_b64=image_b64,
                 mime_type=mime_type,
             )
@@ -2059,8 +2061,10 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
         request: Request, meal_id: UUID, payload: MealReplyRequest
     ) -> dict[str, Any]:
         conversation = app.state.meal_conversations.get(meal_id)
-        if conversation is None:
+        if conversation is None or conversation.owner_user_id != session_user_id(request):
             raise HTTPException(status_code=404, detail="Meal conversation not found")
+        if conversation.saved:
+            raise HTTPException(status_code=409, detail="Meal is already saved")
         if not conversation.image_b64:
             raise HTTPException(
                 status_code=400,
@@ -2104,7 +2108,7 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
         request: Request, meal_id: UUID, payload: MealItemEditRequest
     ) -> dict[str, Any]:
         conversation = app.state.meal_conversations.get(meal_id)
-        if conversation is None:
+        if conversation is None or conversation.owner_user_id != session_user_id(request):
             raise HTTPException(status_code=404, detail="Meal conversation not found")
         if conversation.saved:
             raise HTTPException(status_code=409, detail="Meal is already saved")
@@ -2183,8 +2187,10 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
     @app.post("/api/v1/meals/{meal_id}/save")
     async def save_meal_conversation(request: Request, meal_id: UUID) -> dict[str, Any]:
         conversation = app.state.meal_conversations.get(meal_id)
-        if conversation is None:
+        if conversation is None or conversation.owner_user_id != session_user_id(request):
             raise HTTPException(status_code=404, detail="Meal conversation not found")
+        if conversation.saved:
+            raise HTTPException(status_code=409, detail="Meal is already saved")
         conversation.saved = True
         conversation.needs_followup = False
         app.state.meals_store[meal_id] = conversation.meal
@@ -2195,6 +2201,7 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
             image_bytes=None if decoded is None else decoded[0],
             image_mime=None if decoded is None else decoded[1],
         )
+        conversation.image_b64 = ""
         await app.state.ws_hub.broadcast_to_profile(
             session_user_id(request),
             TelemetryPacket(
@@ -2235,10 +2242,15 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
     async def adjust_meal_portion(
         request: Request, meal_id: UUID, payload: MealPortionUpdateRequest
     ) -> dict[str, Any]:
-        meal: MealAnalysisResult | None = app.state.meals_store.get(meal_id)
+        user_id = session_user_id(request)
+        meal: MealAnalysisResult | None = None
         conversation = app.state.meal_conversations.get(meal_id)
-        if meal is None and conversation is not None:
+        if conversation is not None:
+            if conversation.owner_user_id != user_id:
+                raise HTTPException(status_code=404, detail="Meal record not found")
             meal = conversation.meal
+        elif await app.state.repository.load_meal_by_id(user_id, meal_id) is not None:
+            meal = app.state.meals_store.get(meal_id)
         if meal is None:
             raise HTTPException(status_code=404, detail="Meal record not found")
 
@@ -2246,7 +2258,7 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
             new_ratio=payload.consumed_ratio,
             item_inclusion_map=payload.item_inclusions,
         )
-        await app.state.repository.save_meal(session_user_id(request), meal)
+        await app.state.repository.save_meal(user_id, meal)
         await app.state.ws_hub.broadcast_to_profile(
             session_user_id(request),
             TelemetryPacket(
@@ -2268,7 +2280,10 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
         return Response(
             content=image_bytes,
             media_type=mime_type,
-            headers={"Cache-Control": "private, max-age=3600"},
+            headers={
+                "Cache-Control": "private, max-age=3600",
+                "X-Content-Type-Options": "nosniff",
+            },
         )
 
     @app.post("/api/v1/ingest/context")

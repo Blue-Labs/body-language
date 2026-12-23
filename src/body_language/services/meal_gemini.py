@@ -3,7 +3,7 @@
 import base64
 import json
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 try:
     import httpx2 as httpx
@@ -108,6 +108,7 @@ class MealConversation(UTCModel):
     """In-progress photo meal with Gemini follow-ups, saved only after confirmation."""
 
     meal: MealAnalysisResult
+    owner_user_id: UUID
     image_b64: str
     mime_type: str = "image/jpeg"
     turns: list[MealChatTurn] = Field(default_factory=list)
@@ -199,14 +200,20 @@ def decode_meal_image(
     image_b64: str, max_bytes: int = MAX_MEAL_IMAGE_BYTES
 ) -> tuple[bytes, str] | None:
     """Decodes a meal photo payload, rejecting empty or oversized images."""
-    cleaned, mime_type = strip_image_payload(image_b64)
+    cleaned, _declared_mime = strip_image_payload(image_b64)
     try:
-        raw = base64.b64decode(cleaned, validate=False)
+        raw = base64.b64decode(cleaned, validate=True)
     except ValueError, TypeError:
         return None
     if not raw or len(raw) > max_bytes:
         return None
-    return raw, mime_type
+    if raw.startswith(b"\xff\xd8\xff"):
+        return raw, "image/jpeg"
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return raw, "image/png"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return raw, "image/webp"
+    return None
 
 
 def parse_gemini_meal_payload(payload: dict[str, Any]) -> dict[str, Any]:
