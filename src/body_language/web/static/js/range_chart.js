@@ -295,7 +295,7 @@ export class RangeChart {
       const stroke = dot.series && marker !== "in_range" ? DOT_FILL[marker] : "none";
       const bounds = dot.oxygen_interval;
       if (bounds && intervalFmt) {
-        const x = xFor(dot.recorded_at).toFixed(1);
+        const x = Math.max(left, Math.min(left + plotW, xFor(dot.recorded_at))).toFixed(1);
         const y = yFor(dot.value).toFixed(1);
         const x1 = Math.max(left, xFor(bounds.start)).toFixed(1);
         const x2 = Math.min(left + plotW, xFor(bounds.end)).toFixed(1);
