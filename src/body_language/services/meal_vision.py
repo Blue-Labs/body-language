@@ -90,7 +90,7 @@ class MealAnalysisResult(UTCModel):
         ratio = self.consumed_ratio
         active = [item for item in self.items if item.included]
         item_loads = [item.glycemic_load for item in active if item.glycemic_load is not None]
-        if item_loads:
+        if active and len(item_loads) == len(active):
             load = round(sum(item_loads) * ratio, 1)
         elif not active and any(item.glycemic_load is not None for item in self.items):
             load = 0.0

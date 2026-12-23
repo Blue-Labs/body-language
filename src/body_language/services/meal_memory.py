@@ -495,6 +495,16 @@ def normalize_food_key(name: str) -> str:
     return _WHITESPACE_RE.sub(" ", cleaned).strip()
 
 
+_NON_SWAP_CATEGORIES = frozenset(
+    {"fruit", "vegetable", "protein", "starch", "beverage", "other"}
+)
+_EGG_NAME_RE = re.compile(r"\b(?:eggs?|omelettes?|omelets?)\b")
+_BREAD_NAME_RE = re.compile(r"\b(?:bread|toast|sourdough|english muffins?|rye|bagels?)\b")
+_FAT_NAME_RE = re.compile(r"\b(?:butter|olive oil|cooking oil|cooking spray|ghee|oils?)\b")
+_CHEESE_NAME_RE = re.compile(r"\b(?:cheese|swiss|cheddar|mozzarella|provolone)\b")
+_MILK_NAME_RE = re.compile(r"\b(?:milk|creamer|half & half|half and half)\b")
+
+
 def detect_swap_group(item: MealItemBreakdown | dict[str, Any]) -> str | None:
     """Identifies whether a meal item belongs to one of the curated quick-swap groups."""
     category = (
@@ -502,17 +512,19 @@ def detect_swap_group(item: MealItemBreakdown | dict[str, Any]) -> str | None:
     )
     if category in SWAP_GROUPS:
         return str(category)
+    if category in _NON_SWAP_CATEGORIES:
+        return None
     name = (item.name if isinstance(item, MealItemBreakdown) else str(item.get("name") or "")).lower()
-    if any(token in name for token in ("egg", "omelette", "omelet")):
+    if _EGG_NAME_RE.search(name):
         return "egg"
-    if any(token in name for token in ("bread", "toast", "sourdough", "english muffin", "rye", "bagel")):
+    if _BREAD_NAME_RE.search(name):
         return "bread"
-    if any(token in name for token in ("butter", "olive oil", "cooking oil", "cooking spray", "ghee", "oil")):
+    if _FAT_NAME_RE.search(name):
         if "peanut butter" not in name and "almond butter" not in name and "nut butter" not in name:
             return "cooking_fat"
-    if any(token in name for token in ("cheese", "swiss", "cheddar", "mozzarella", "provolone")):
+    if _CHEESE_NAME_RE.search(name):
         return "cheese"
-    if any(token in name for token in ("milk", "creamer", "half & half", "half and half")):
+    if _MILK_NAME_RE.search(name):
         return "milk"
     return None
 
