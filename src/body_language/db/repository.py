@@ -409,7 +409,7 @@ class TelemetryRepository:
         self._memory_scale: dict[UUID, dict[str, Any]] = {}
         self._memory_biometrics: dict[UUID, dict[str, Any]] = {}
         self._glucose_points: dict[datetime, int] = {}
-        self._meal_ratios: dict[datetime, float] = {}
+        self._meal_ratios: dict[tuple[UUID, datetime], float] = {}
         self._memory_meals: dict[UUID, StoredMeal] = {}
         self._memory_meal_images: dict[UUID, tuple[bytes, str]] = {}
         self._vital_points: dict[tuple[UUID, str, datetime], tuple[float, str, OxygenInterval | None]] = {}
@@ -461,11 +461,14 @@ class TelemetryRepository:
         for moment in [item for item in self._body_fat_points if item < cutoff]:
             del self._body_fat_points[moment]
 
-    def _remember_meal(self, recorded_at: datetime, consumed_ratio: float) -> None:
-        self._meal_ratios[recorded_at] = float(consumed_ratio)
-        cutoff = max(self._meal_ratios) - _GLUCOSE_MEMORY_RETENTION
-        for moment in [item for item in self._meal_ratios if item < cutoff]:
-            del self._meal_ratios[moment]
+    def _remember_meal(
+        self, user_id: UUID, recorded_at: datetime, consumed_ratio: float
+    ) -> None:
+        self._meal_ratios[(user_id, recorded_at)] = float(consumed_ratio)
+        latest = max(moment for _owner, moment in self._meal_ratios)
+        cutoff = latest - _GLUCOSE_MEMORY_RETENTION
+        for key in [item for item in self._meal_ratios if item[1] < cutoff]:
+            del self._meal_ratios[key]
 
     async def verify_and_seed_default_user(
         self,
@@ -1805,7 +1808,16 @@ class TelemetryRepository:
         for recorded_at, metric_type, value, unit, source in vitals:
             recorded = ensure_utc(recorded_at)
             interval = (oxygen_intervals or {}).get(recorded) if metric_type == "spo2" else None
-            vital_rows[(recorded, metric_type)] = {
+            key = (recorded, metric_type)
+            existing = vital_rows.get(key)
+            if (
+                existing is not None
+                and metric_type == "steps"
+                and STEP_SOURCE_PRIORITY.get(source, 0)
+                < STEP_SOURCE_PRIORITY.get(str(existing["source"]), 0)
+            ):
+                continue
+            vital_rows[key] = {
                 "time": recorded,
                 "user_id": user_id,
                 "metric_type": metric_type,
@@ -2450,29 +2462,30 @@ class TelemetryRepository:
                     found[meal.meal_id] = meal
                 else:
                     found.pop(meal.meal_id, None)
-        if user_id == DEFAULT_PROFILE_ID:
-            for recorded_at, consumed_ratio in self._meal_ratios.items():
-                if recorded_at < since_utc:
-                    continue
-                known = any(meal.recorded_at == recorded_at for meal in found.values())
-                if consumed_ratio > 0 and not known:
-                    meal_id = uuid5(NAMESPACE_URL, f"meal:{user_id}:{recorded_at.isoformat()}")
-                    found[meal_id] = StoredMeal(
-                        meal_id=meal_id,
-                        user_id=user_id,
-                        recorded_at=recorded_at,
-                        classification="MANUAL",
-                        consumed_ratio=consumed_ratio,
-                        base_calories=0,
-                        base_carbs_g=0.0,
-                        base_protein_g=0.0,
-                        base_fat_g=0.0,
-                        items_breakdown=[],
-                    )
-                elif consumed_ratio <= 0:
-                    for meal_id, meal in list(found.items()):
-                        if meal.recorded_at == recorded_at:
-                            found.pop(meal_id, None)
+        for (owner_id, recorded_at), consumed_ratio in self._meal_ratios.items():
+            if owner_id != user_id:
+                continue
+            if recorded_at < since_utc:
+                continue
+            known = any(meal.recorded_at == recorded_at for meal in found.values())
+            if consumed_ratio > 0 and not known:
+                meal_id = uuid5(NAMESPACE_URL, f"meal:{user_id}:{recorded_at.isoformat()}")
+                found[meal_id] = StoredMeal(
+                    meal_id=meal_id,
+                    user_id=user_id,
+                    recorded_at=recorded_at,
+                    classification="MANUAL",
+                    consumed_ratio=consumed_ratio,
+                    base_calories=0,
+                    base_carbs_g=0.0,
+                    base_protein_g=0.0,
+                    base_fat_g=0.0,
+                    items_breakdown=[],
+                )
+            elif consumed_ratio <= 0:
+                for meal_id, meal in list(found.items()):
+                    if meal.recorded_at == recorded_at:
+                        found.pop(meal_id, None)
         return sorted(found.values(), key=lambda meal: meal.recorded_at)
 
     async def load_recent_meals(self, user_id: UUID, days: int = 14) -> list[StoredMeal]:
@@ -2662,7 +2675,7 @@ class TelemetryRepository:
         image_mime: str | None = None,
     ) -> None:
         recorded_at = ensure_utc(meal.recorded_at)
-        self._remember_meal(recorded_at, float(meal.consumed_ratio))
+        self._remember_meal(user_id, recorded_at, float(meal.consumed_ratio))
         existing = self._memory_meals.get(meal.meal_id)
         kept_image = image_bytes is not None or (
             existing.has_image if existing is not None else False
@@ -2670,6 +2683,9 @@ class TelemetryRepository:
         if image_bytes:
             mime = image_mime or "image/jpeg"
             self._memory_meal_images[meal.meal_id] = (image_bytes, mime)
+            while len(self._memory_meal_images) > 32:
+                oldest_id = next(iter(self._memory_meal_images))
+                del self._memory_meal_images[oldest_id]
             kept_image = True
         elif existing is not None and existing.has_image:
             kept_image = True
@@ -2718,6 +2734,10 @@ class TelemetryRepository:
                 "consumed_ratio": meal.consumed_ratio,
                 "items_breakdown": [i.model_dump() for i in meal.items],
                 "glycemic_guidance": meal.glycemic_guidance(),
+                "base_calories": int(base["calories"]),
+                "base_carbs_g": float(base["carbs_g"]),
+                "base_protein_g": float(base["protein_g"]),
+                "base_fat_g": float(base["fat_g"]),
             }
             if image_bytes:
                 values["image_bytes"] = image_bytes
@@ -2733,6 +2753,7 @@ class TelemetryRepository:
                     .on_conflict_do_update(
                         index_elements=["id"],
                         set_=update_fields,
+                        where=MealModel.user_id == user_id,
                     )
                 )
                 await session.execute(stmt)
@@ -2978,6 +2999,7 @@ class TelemetryRepository:
             "telemetry_scale": 0,
             "telemetry_context": 0,
             "meals": 0,
+            "samsung_oxygen_revisions": 0,
         }
         if not self.db_available or self._session_factory is None:
             return counts
@@ -3010,6 +3032,15 @@ class TelemetryRepository:
                 # 5. Meals
                 m_stmt = delete(MealModel).where(MealModel.recorded_at <= cutoff)
                 counts["meals"] = (await session.execute(m_stmt)).rowcount or 0
+
+                # 6. Samsung oxygen revision tombstones
+                if source_filter is None or source_filter == SAMSUNG_OXYGEN_SOURCE:
+                    r_stmt = delete(SamsungOxygenRevisionModel).where(
+                        SamsungOxygenRevisionModel.changed_at <= cutoff
+                    )
+                    counts["samsung_oxygen_revisions"] = (
+                        await session.execute(r_stmt)
+                    ).rowcount or 0
 
                 await session.commit()
         except Exception:
