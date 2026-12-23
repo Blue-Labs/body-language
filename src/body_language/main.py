@@ -2249,7 +2249,10 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
             if conversation.owner_user_id != user_id:
                 raise HTTPException(status_code=404, detail="Meal record not found")
             meal = conversation.meal
-        elif await app.state.repository.load_meal_by_id(user_id, meal_id) is not None:
+        elif (
+            meal_id in app.state.meals_store
+            and await app.state.repository.load_meal_by_id(user_id, meal_id) is not None
+        ):
             meal = app.state.meals_store.get(meal_id)
         if meal is None:
             raise HTTPException(status_code=404, detail="Meal record not found")
