@@ -2076,6 +2076,7 @@ class TelemetryRepository:
                     existing is not None
                     and existing[1] != SAMSUNG_OXYGEN_SOURCE
                     and existing[2] is None
+                    and point.recorded_at >= since
                 ):
                     continue
                 points[point.recorded_at] = (

@@ -108,3 +108,25 @@ async def test_spot_spo2_cannot_hide_samsung_interval_in_memory() -> None:
     assert recorded_at == midpoint
     assert value == 93.0
     assert interval is not None
+
+
+@pytest.mark.asyncio
+async def test_out_of_window_spot_keeps_overlapping_samsung_interval() -> None:
+    repo = TelemetryRepository()
+    now = datetime.now(UTC).replace(microsecond=0)
+    midpoint = now - timedelta(minutes=20)
+    await repo.record_vital(
+        DEFAULT_PROFILE_ID, "spo2", 99.0, "%", midpoint, source="galaxy_watch_9"
+    )
+    record = SamsungOxygenRecord.model_validate({
+        "uid": "overlap-interval", "changed_at": now, "intervals": [_point(midpoint, 93)],
+    })
+    assert await repo.reconcile_samsung_oxygen(DEFAULT_PROFILE_ID, [record]) == 1
+    samples = await repo.load_oxygen_samples(
+        DEFAULT_PROFILE_ID, midpoint + timedelta(seconds=10)
+    )
+    assert len(samples) == 1
+    recorded_at, value, interval = samples[0]
+    assert recorded_at == midpoint
+    assert value == 93.0
+    assert interval is not None
