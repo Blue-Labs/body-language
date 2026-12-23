@@ -77,6 +77,14 @@
             android:text="@string/sync_now" />
 
         <Button
+            android:id="@+id/samsung_oxygen"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/samsung_oxygen_import"
+            android:visibility="gone" />
+
+        <Button
             android:id="@+id/backfill"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

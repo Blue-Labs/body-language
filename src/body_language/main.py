@@ -1,16 +1,18 @@
 """FastAPI application factory, lifespan HTTP/2 client & PostgreSQL repository, WebSocket hub, and Phase 1-5 API routes."""
 
 import hashlib
+import inspect
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
 import uvicorn
 from cryptography.fernet import Fernet
 from fastapi import (
+    Body,
     FastAPI,
     Form,
     HTTPException,
@@ -23,7 +25,8 @@ from fastapi import (
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+from sqlalchemy.exc import SQLAlchemyError
 
 try:
     import httpx2 as httpx
@@ -77,6 +80,7 @@ from body_language.core.chart_explore import (
 from body_language.core.config import get_bootstrap_settings
 from body_language.core.crypto import (
     CredentialVaultCrypto,
+    UTCModel,
     decrypt_secret_text,
     encrypt_secret_text,
 )
@@ -90,9 +94,12 @@ from body_language.core.glucose_chart import (
     GlucoseSample,
     build_glucose_chart,
     chart_json,
+    chart_meal_from_record,
     glucose_tunable_entries,
+    meal_history_since,
     settings_from_tunables,
 )
+from body_language.core.oxygen import OxygenInterval, SamsungOxygenRecord
 from body_language.core.tunables import TunableEntry, TunablesRegistry, is_secret_tunable
 from body_language.core.units import convert_glucose, convert_weight_from_kg
 from body_language.core.vital_ranges import (
@@ -105,7 +112,12 @@ from body_language.core.vital_ranges import (
     vital_tunable_entries,
 )
 from body_language.core.vital_ranges import settings_from_tunables as vital_settings_from_tunables
-from body_language.core.websocket_bus import ConnectionHub, PresenceMember, TelemetryPacket
+from body_language.core.websocket_bus import (
+    ConnectionHub,
+    PresenceMember,
+    TelemetryPacket,
+    classify_presence_device,
+)
 from body_language.db.repository import (
     DEFAULT_OWNER_EMAIL,
     DEFAULT_PROFILE_ID,
@@ -142,12 +154,22 @@ from body_language.services.meal_gemini import (
     MealConversation,
     apply_gemini_update,
     conversation_view,
+    decode_meal_image,
     meal_from_gemini_payload,
     strip_image_payload,
+)
+from body_language.services.meal_memory import (
+    SWAP_OPTIONS_BY_ID,
+    apply_swap_preset,
+    build_meal_memory,
+    format_pantry_prompt,
+    scale_item_quantity,
+    serialize_swap_groups,
 )
 from body_language.services.meal_vision import (
     ImageClassification,
     MealAnalysisResult,
+    MealItemBreakdown,
     TwoPassMealVisionRouter,
 )
 
@@ -169,6 +191,8 @@ class ProfilePreferencesUpdate(BaseModel):
     height_cm: float | None = Field(default=None, gt=50.0, lt=260.0)
     birth_date: date | None = None
     glycemic_status: str | None = Field(default=None, pattern="^(normal|prediabetes|diabetic)$")
+    meal_memory_days: int | None = Field(default=None, ge=0, le=90)
+    nutrition_standard: str | None = Field(default=None, pattern="^(auto|USDA|CFIA)$")
 
 
 class PersonalAccessTokenCreate(BaseModel):
@@ -224,7 +248,19 @@ class MealPortionUpdateRequest(BaseModel):
     item_inclusions: dict[str, bool] | None = None
 
 
-class S26VitalBatchItem(BaseModel):
+class MealItemEditRequest(BaseModel):
+    """Payload for direct tap-based item edits without a chat round trip."""
+
+    index: int | None = Field(default=None, ge=0)
+    quantity: float | None = Field(default=None, ge=0.0, le=50.0)
+    included: bool | None = None
+    swap_preset: str | None = Field(default=None, max_length=64)
+    add_staple_key: str | None = Field(default=None, max_length=120)
+    add_preset: str | None = Field(default=None, max_length=64)
+    remove: bool = False
+
+
+class S26VitalBatchItem(UTCModel):
     """Single vital reading from S26 Ultra Health Connect (Watch 9)."""
 
     metric_type: str = Field(
@@ -237,6 +273,19 @@ class S26VitalBatchItem(BaseModel):
     source: str = "galaxy_watch_9"
     trend_arrow: str | None = None
     rate_of_change: float | None = None
+    oxygen_interval: OxygenInterval | None = None
+
+    @model_validator(mode="after")
+    def _valid_oxygen_interval(self) -> "S26VitalBatchItem":
+        bounds = self.oxygen_interval
+        if bounds is not None and (
+            self.metric_type != "spo2"
+            or self.unit != "%"
+            or not bounds.start <= self.recorded_at <= bounds.end
+            or not bounds.minimum <= self.value <= bounds.maximum
+        ):
+            raise ValueError("Oxygen intervals require an SpO2 percentage within the time and value bounds")
+        return self
 
 
 class ManualWeighInRequest(BaseModel):
@@ -746,8 +795,11 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
         hours = chart_hours if chart_hours is not None else settings.chart_hours
         horizon = max(hours, 24)
         since = moment - timedelta(hours=horizon, minutes=settings.postprandial_window_minutes)
+        timezone_name = await timezone_for_profile(profile_id)
+        window_start = moment - timedelta(hours=hours)
+        meal_since = min(since, meal_history_since(window_start, timezone_name))
         raw_samples = await app.state.repository.load_glucose_samples(profile_id, since)
-        meals = await app.state.repository.load_meal_times(profile_id, since)
+        stored_meals = await app.state.repository.load_chart_meals(profile_id, meal_since)
         snap = app.state.repository.snapshot
         birth_date = subject.birth_date if subject is not None else snap.birth_date
         glycemic_status = subject.glycemic_status if subject is not None else snap.glycemic_status
@@ -756,10 +808,27 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
                 GlucoseSample(recorded_at=recorded_at, value_mg_dl=value)
                 for recorded_at, value in raw_samples
             ],
-            meal_times=meals,
+            meal_times=[meal.recorded_at for meal in stored_meals],
+            meals=[
+                chart_meal_from_record(
+                    meal_id=meal.meal_id,
+                    recorded_at=meal.recorded_at,
+                    has_image=meal.has_image,
+                    classification=meal.classification,
+                    consumed_ratio=meal.consumed_ratio,
+                    base_calories=meal.base_calories,
+                    base_carbs_g=meal.base_carbs_g,
+                    base_protein_g=meal.base_protein_g,
+                    base_fat_g=meal.base_fat_g,
+                    items_breakdown=meal.items_breakdown,
+                    notes=meal.notes,
+                    glycemic_guidance=meal.glycemic_guidance,
+                )
+                for meal in stored_meals
+            ],
             birth_date=birth_date,
             glycemic_status=glycemic_status,
-            timezone_name=await timezone_for_profile(profile_id),
+            timezone_name=timezone_name,
             settings=settings,
             now=moment,
             chart_hours=chart_hours,
@@ -795,8 +864,8 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
         heart_rows = await app.state.repository.load_vital_samples(
             profile_id, "heart_rate", vital_since
         )
-        step_rows = await app.state.repository.load_vital_samples(profile_id, "steps", step_since)
-        spo2_rows = await app.state.repository.load_vital_samples(profile_id, "spo2", spo2_since)
+        step_rows = await app.state.repository.load_sourced_vital_samples(profile_id, "steps", step_since)
+        spo2_rows = await app.state.repository.load_oxygen_samples(profile_id, spo2_since)
         bp_systolic_rows = await app.state.repository.load_vital_samples(
             profile_id, "blood_pressure_systolic", bp_since
         )
@@ -810,7 +879,10 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
         biological_sex = subject.biological_sex if subject is not None else snap.biological_sex
         return build_vital_charts(
             heart_rate=[TimedSample(recorded_at=when, value=value) for when, value in heart_rows],
-            spo2=[TimedSample(recorded_at=when, value=value) for when, value in spo2_rows],
+            spo2=[
+                TimedSample(recorded_at=when, value=value, oxygen_interval=bounds)
+                for when, value, bounds in spo2_rows
+            ],
             blood_pressure_systolic=[
                 TimedSample(recorded_at=when, value=value) for when, value in bp_systolic_rows
             ],
@@ -818,7 +890,7 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
                 TimedSample(recorded_at=when, value=value) for when, value in bp_diastolic_rows
             ],
             body_fat=[TimedSample(recorded_at=when, value=value) for when, value in fat_rows],
-            steps=[TimedSample(recorded_at=when, value=value) for when, value in step_rows],
+            steps=[TimedSample(recorded_at=when, value=value, source=source) for when, value, source in step_rows],
             context=[
                 ContextSample(recorded_at=when, posture=posture) for when, posture in context_rows
             ],
@@ -1145,6 +1217,7 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
                     else (account_user.email if account_user else "")
                 ),
                 "user_avatar_url": session_user.avatar_url if session_user is not None else None,
+                "user_id": str(actor_id),
                 "view_profile_id": str(view_profile_id),
                 "view_profiles": [profile.model_dump(mode="json") for profile in view_profiles],
                 "chart_subject": chart_subject.slug,
@@ -1171,6 +1244,8 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
                 "twin_height_cm": snap.height_cm,
                 "user_birth_date": account_snap.birth_date.isoformat(),
                 "user_glycemic_status": account_snap.glycemic_status,
+                "user_meal_memory_days": account_snap.meal_memory_days,
+                "user_nutrition_standard": account_snap.nutrition_standard,
                 "glucose_chart": glucose_chart.model_dump(mode="json"),
                 "glucose_chart_json": chart_json(glucose_chart),
                 "vital_charts": vital_charts.model_dump(mode="json"),
@@ -1369,6 +1444,7 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
                     else resolved.display_name
                 ),
                 "user_avatar_url": chart_viewer_avatar,
+                "user_id": str(actor_id),
                 "user_email": (
                     request.state.session.email
                     if getattr(request.state, "session", None) is not None
@@ -1385,6 +1461,8 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
                 "user_height_cm": account_snap.height_cm,
                 "user_birth_date": account_snap.birth_date.isoformat(),
                 "user_glycemic_status": account_snap.glycemic_status,
+                "user_meal_memory_days": account_snap.meal_memory_days,
+                "user_nutrition_standard": account_snap.nutrition_standard,
                 "explore": explore.model_dump(mode="json"),
                 "explore_json": explore.model_dump_json().replace("<", "\\u003c"),
                 "chart_embed_json": embedded_chart,
@@ -1424,6 +1502,7 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
                     else (session_user.email if session_user is not None else "")
                 ),
                 "user_avatar_url": session_user.avatar_url if session_user is not None else None,
+                "user_id": str(actor_id),
                 "view_profile_id": str(actor_id),
                 "view_profiles": [
                     profile.model_dump(mode="json")
@@ -1435,6 +1514,8 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
                 "user_height_cm": account_snap.height_cm,
                 "user_birth_date": account_snap.birth_date.isoformat(),
                 "user_glycemic_status": account_snap.glycemic_status,
+                "user_meal_memory_days": account_snap.meal_memory_days,
+                "user_nutrition_standard": account_snap.nutrition_standard,
             },
         )
         response.headers["Cache-Control"] = "no-store"
@@ -1589,6 +1670,8 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
                 payload.height_cm is not None,
                 payload.birth_date is not None,
                 payload.glycemic_status is not None,
+                payload.meal_memory_days is not None,
+                payload.nutrition_standard is not None,
             )
         )
         if profile_changed:
@@ -1599,6 +1682,8 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
                 height_cm=payload.height_cm,
                 birth_date=payload.birth_date,
                 glycemic_status=payload.glycemic_status,
+                meal_memory_days=payload.meal_memory_days,
+                nutrition_standard=payload.nutrition_standard,
             )
             snap = await app.state.repository.load_hud_snapshot(actor_id)
             await app.state.ws_hub.broadcast_to_profile(
@@ -1807,8 +1892,126 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
     async def meal_logger_ready() -> dict[str, Any]:
         return {"gemini_configured": resolve_gemini_client() is not None}
 
+    async def meal_user_context(
+        request: Request,
+    ) -> tuple[str, int, str, dict[str, Any], str]:
+        user_id = session_user_id(request)
+        snap = await app.state.repository.load_hud_snapshot(user_id)
+        recent = await app.state.repository.load_recent_meals(
+            user_id, days=snap.meal_memory_days
+        )
+        memory = build_meal_memory(recent)
+        pantry_prompt = format_pantry_prompt(
+            memory["staples"],
+            nutrition_standard=snap.nutrition_standard,
+        )
+        return (
+            snap.glycemic_status,
+            snap.meal_memory_days,
+            snap.nutrition_standard,
+            memory,
+            pantry_prompt,
+        )
+
+    async def call_meal_converse(
+        client: Any,
+        image_b64: str,
+        mime_type: str,
+        turns: list[MealChatTurn],
+        glycemic_status: str,
+        pantry_prompt: str,
+    ) -> dict[str, Any]:
+        params = inspect.signature(client.converse).parameters
+        kwargs: dict[str, Any] = {
+            "http_client": app.state.http_client,
+            "glycemic_status": glycemic_status,
+        }
+        if "pantry_prompt" in params:
+            kwargs["pantry_prompt"] = pantry_prompt
+        return await client.converse(image_b64, mime_type, turns, **kwargs)
+
+    @app.get("/api/v1/meals/memory")
+    async def get_meal_memory(request: Request) -> dict[str, Any]:
+        _, memory_days, nutrition_standard, memory, _ = await meal_user_context(request)
+        return {
+            "meal_memory_days": memory_days,
+            "nutrition_standard": nutrition_standard,
+            "usual_meals": memory["usual_meals"],
+            "staples": memory["staples"],
+            "swap_groups": serialize_swap_groups(nutrition_standard),
+        }
+
+    @app.post("/api/v1/meals/clone/{source_meal_id}")
+    async def clone_recent_meal(
+        request: Request, source_meal_id: UUID
+    ) -> dict[str, Any]:
+        user_id = session_user_id(request)
+        stored = await app.state.repository.load_meal_by_id(user_id, source_meal_id)
+        if stored is None:
+            raise HTTPException(status_code=404, detail="Saved meal not found")
+        items: list[MealItemBreakdown] = []
+        for raw in stored.items_breakdown:
+            if not isinstance(raw, dict):
+                continue
+            name = str(raw.get("name") or "").strip()
+            if not name:
+                continue
+            qty_raw = raw.get("quantity")
+            qty = float(qty_raw) if qty_raw is not None and float(qty_raw) > 0 else 1.0
+            gl_raw = raw.get("glycemic_load")
+            item_gl = None if gl_raw is None else max(0.0, float(gl_raw))
+            items.append(
+                MealItemBreakdown(
+                    name=name,
+                    estimated_grams=max(0.0, float(raw.get("estimated_grams") or 0.0)),
+                    calories=max(0, int(round(float(raw.get("calories") or 0)))),
+                    carbs_g=max(0.0, float(raw.get("carbs_g") or 0.0)),
+                    protein_g=max(0.0, float(raw.get("protein_g") or 0.0)),
+                    fat_g=max(0.0, float(raw.get("fat_g") or 0.0)),
+                    included=bool(raw.get("included", True)),
+                    quantity=round(qty, 2),
+                    unit=str(raw["unit"]).strip() if raw.get("unit") else None,
+                    glycemic_load=item_gl,
+                    category=str(raw["category"]).strip() if raw.get("category") else None,
+                    variant=str(raw["variant"]).strip() if raw.get("variant") else None,
+                )
+            )
+        if not items:
+            raise HTTPException(status_code=400, detail="Saved meal has no items to clone")
+        guidance = stored.glycemic_guidance or {}
+        load_raw = guidance.get("glycemic_load")
+        hours_raw = guidance.get("elevated_glucose_hours")
+        meal = MealAnalysisResult(
+            meal_id=uuid4(),
+            classification="MANUAL",
+            ai_model_used="memory:clone",
+            consumed_ratio=1.0,
+            items=items,
+            notes=stored.notes,
+            glycemic_load=None if load_raw is None else float(load_raw),
+            glycemic_load_band=guidance.get("glycemic_load_band"),
+            ingest_order=list(guidance.get("ingest_order") or []),
+            elevated_glucose_hours=None if hours_raw is None else float(hours_raw),
+            glycemic_summary=guidance.get("glycemic_summary"),
+        )
+        msg = "Loaded from your usual meal. Adjust any item below, then tap Save meal."
+        conversation = MealConversation(
+            meal=meal,
+            image_b64="",
+            mime_type="image/jpeg",
+            turns=[MealChatTurn(role="assistant", text=msg)],
+            choices=[],
+            needs_followup=False,
+            saved=False,
+            assistant_message=msg,
+        )
+        app.state.meal_conversations[meal.meal_id] = conversation
+        return conversation_view(conversation)
+
     @app.post("/api/v1/meals/start")
-    async def start_meal_conversation(payload: MealStartRequest) -> dict[str, Any]:
+    async def start_meal_conversation(
+        request: Request, payload: MealStartRequest
+    ) -> dict[str, Any]:
         client = resolve_gemini_client()
         if client is None:
             raise HTTPException(
@@ -1816,12 +2019,15 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
                 detail="Set the Gemini API key in Runtime Tunables to use the meal logger.",
             )
         image_b64, mime_type = strip_image_payload(payload.image_b64)
+        glycemic_status, _, _, _, pantry_prompt = await meal_user_context(request)
         try:
-            gemini_payload = await client.converse(
+            gemini_payload = await call_meal_converse(
+                client,
                 image_b64,
                 mime_type,
                 [],
-                http_client=app.state.http_client,
+                glycemic_status=glycemic_status,
+                pantry_prompt=pantry_prompt,
             )
         except Exception as exc:
             raise HTTPException(
@@ -1849,10 +2055,17 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
         return conversation_view(conversation)
 
     @app.post("/api/v1/meals/{meal_id}/reply")
-    async def reply_meal_conversation(meal_id: UUID, payload: MealReplyRequest) -> dict[str, Any]:
+    async def reply_meal_conversation(
+        request: Request, meal_id: UUID, payload: MealReplyRequest
+    ) -> dict[str, Any]:
         conversation = app.state.meal_conversations.get(meal_id)
         if conversation is None:
             raise HTTPException(status_code=404, detail="Meal conversation not found")
+        if not conversation.image_b64:
+            raise HTTPException(
+                status_code=400,
+                detail="Use the item controls to adjust a cloned meal, or take a photo for chat.",
+            )
         client = resolve_gemini_client()
         if client is None:
             raise HTTPException(
@@ -1860,12 +2073,15 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
                 detail="Set the Gemini API key in Runtime Tunables to use the meal logger.",
             )
         conversation.turns.append(MealChatTurn(role="user", text=payload.text.strip()))
+        glycemic_status, _, _, _, pantry_prompt = await meal_user_context(request)
         try:
-            gemini_payload = await client.converse(
+            gemini_payload = await call_meal_converse(
+                client,
                 conversation.image_b64,
                 conversation.mime_type,
                 conversation.turns,
-                http_client=app.state.http_client,
+                glycemic_status=glycemic_status,
+                pantry_prompt=pantry_prompt,
             )
         except Exception as exc:
             raise HTTPException(
@@ -1883,6 +2099,87 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
             ) from exc
         return conversation_view(conversation)
 
+    @app.patch("/api/v1/meals/{meal_id}/items")
+    async def edit_meal_items(
+        request: Request, meal_id: UUID, payload: MealItemEditRequest
+    ) -> dict[str, Any]:
+        conversation = app.state.meal_conversations.get(meal_id)
+        if conversation is None:
+            raise HTTPException(status_code=404, detail="Meal conversation not found")
+        if conversation.saved:
+            raise HTTPException(status_code=409, detail="Meal is already saved")
+        _, _, nutrition_standard, memory, _ = await meal_user_context(request)
+        items = list(conversation.meal.items)
+
+        if payload.add_staple_key:
+            staple = next(
+                (entry for entry in memory["staples"] if entry["key"] == payload.add_staple_key),
+                None,
+            )
+            if staple is None:
+                raise HTTPException(status_code=404, detail="Saved staple not found")
+            items.append(
+                MealItemBreakdown(
+                    name=str(staple["name"]),
+                    estimated_grams=float(staple["per_unit_grams"]),
+                    calories=int(staple["per_unit_calories"]),
+                    carbs_g=float(staple["per_unit_carbs_g"]),
+                    protein_g=float(staple["per_unit_protein_g"]),
+                    fat_g=float(staple["per_unit_fat_g"]),
+                    included=True,
+                    quantity=1.0,
+                    unit=str(staple.get("unit") or "serving"),
+                    glycemic_load=staple.get("per_unit_glycemic_load"),
+                    category=staple.get("category"),
+                    variant=staple.get("variant"),
+                )
+            )
+        elif payload.add_preset:
+            option = SWAP_OPTIONS_BY_ID.get(payload.add_preset)
+            if option is None:
+                raise HTTPException(status_code=400, detail="Unknown preset item")
+            vals = option.for_standard(nutrition_standard)
+            items.append(
+                MealItemBreakdown(
+                    name=vals["name"],
+                    estimated_grams=float(vals["estimated_grams"]),
+                    calories=int(vals["calories"]),
+                    carbs_g=float(vals["carbs_g"]),
+                    protein_g=float(vals["protein_g"]),
+                    fat_g=float(vals["fat_g"]),
+                    included=True,
+                    quantity=1.0,
+                    unit=vals["unit"],
+                    glycemic_load=float(vals["glycemic_load"]),
+                    category=vals["group"],
+                    variant=vals["id"],
+                )
+            )
+        else:
+            if payload.index is None or payload.index >= len(items):
+                raise HTTPException(status_code=404, detail="Meal item not found")
+            target = items[payload.index]
+            if payload.remove:
+                items.pop(payload.index)
+            else:
+                if payload.swap_preset is not None:
+                    try:
+                        target = apply_swap_preset(
+                            target,
+                            payload.swap_preset,
+                            nutrition_standard=nutrition_standard,
+                        )
+                    except ValueError as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+                if payload.quantity is not None:
+                    target = scale_item_quantity(target, payload.quantity)
+                if payload.included is not None:
+                    target = target.model_copy(update={"included": payload.included})
+                items[payload.index] = target
+
+        conversation.meal.items = items
+        return conversation_view(conversation)
+
     @app.post("/api/v1/meals/{meal_id}/save")
     async def save_meal_conversation(request: Request, meal_id: UUID) -> dict[str, Any]:
         conversation = app.state.meal_conversations.get(meal_id)
@@ -1891,7 +2188,13 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
         conversation.saved = True
         conversation.needs_followup = False
         app.state.meals_store[meal_id] = conversation.meal
-        await app.state.repository.save_meal(session_user_id(request), conversation.meal)
+        decoded = decode_meal_image(conversation.image_b64)
+        await app.state.repository.save_meal(
+            session_user_id(request),
+            conversation.meal,
+            image_bytes=None if decoded is None else decoded[0],
+            image_mime=None if decoded is None else decoded[1],
+        )
         await app.state.ws_hub.broadcast_to_profile(
             session_user_id(request),
             TelemetryPacket(
@@ -1904,13 +2207,20 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
 
     @app.post("/api/v1/meals/analyze")
     async def analyze_meal_photo(request: Request, payload: MealAnalyzeRequest) -> dict[str, Any]:
+        image_b64, _mime_type = strip_image_payload(payload.image_b64)
         result: MealAnalysisResult = await app.state.meal_router.analyze_image(
-            image_b64=payload.image_b64,
+            image_b64=image_b64,
             hint_classification=payload.hint_classification,
             http_client=app.state.http_client,
         )
         app.state.meals_store[result.meal_id] = result
-        await app.state.repository.save_meal(session_user_id(request), result)
+        decoded = decode_meal_image(payload.image_b64)
+        await app.state.repository.save_meal(
+            session_user_id(request),
+            result,
+            image_bytes=None if decoded is None else decoded[0],
+            image_mime=None if decoded is None else decoded[1],
+        )
         return {
             "meal_id": str(result.meal_id),
             "classification": result.classification,
@@ -1918,6 +2228,7 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
             "base_totals": result.base_totals,
             "effective_macros": result.effective_macros(),
             "items": [i.model_dump() for i in result.items],
+            **result.glycemic_guidance(),
         }
 
     @app.patch("/api/v1/meals/{meal_id}/portion")
@@ -1945,6 +2256,20 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
             ),
         )
         return {"meal_id": str(meal_id), "effective_macros": effective}
+
+    @app.get("/api/v1/meals/{meal_id}/photo")
+    async def get_meal_photo(request: Request, meal_id: UUID) -> Response:
+        photo = await app.state.repository.load_meal_photo(meal_id)
+        if photo is None:
+            raise HTTPException(status_code=404, detail="Meal photo not found")
+        owner_id, image_bytes, mime_type = photo
+        if not await app.state.repository.can_view_profile(actor_user_id(request), owner_id):
+            raise HTTPException(status_code=404, detail="Meal photo not found")
+        return Response(
+            content=image_bytes,
+            media_type=mime_type,
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
 
     @app.post("/api/v1/ingest/context")
     async def ingest_context_and_posture(
@@ -2077,6 +2402,18 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
             "bia_comparison": comparison.model_dump(mode="json"),
         }
 
+    @app.post("/api/v1/ingest/samsung-oxygen")
+    async def ingest_samsung_oxygen(
+        request: Request,
+        records: Annotated[list[SamsungOxygenRecord], Body(max_length=50)],
+    ) -> dict[str, Any]:
+        profile_id = await ingest_profile_id(request)
+        try:
+            count = await app.state.repository.reconcile_samsung_oxygen(profile_id, records)
+        except (ConnectionError, SQLAlchemyError) as error:
+            raise HTTPException(status_code=503, detail="Unable to store Samsung oxygen changes") from error
+        return {"reconciled": True, "ingested_count": count}
+
     @app.post("/api/v1/ingest/s26-batch")
     async def ingest_s26_watch_vitals(
         request: Request,
@@ -2084,6 +2421,8 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
         history: bool = Query(default=False),
     ) -> dict[str, Any]:
         profile_id = await ingest_profile_id(request)
+        if not history and any(item.oxygen_interval is not None for item in items):
+            raise HTTPException(status_code=422, detail="Oxygen intervals require a history batch")
         glucose_items = sorted(
             (item for item in items if item.metric_type == "glucose"),
             key=lambda item: item.recorded_at,
@@ -2106,6 +2445,7 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
             prepared_glucose.append((item.recorded_at, mg_dl_int, arrow, float(rate), item.source))
             previous_glucose = (item.recorded_at, float(mg_dl_int))
         if history:
+            oxygen_items = {item.recorded_at: item for item in items if item.metric_type == "spo2"}
             stored = await app.state.repository.record_history_batch(
                 profile_id,
                 glucose=prepared_glucose,
@@ -2114,6 +2454,11 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
                     for item in items
                     if item.metric_type != "glucose"
                 ],
+                oxygen_intervals={
+                    when: item.oxygen_interval
+                    for when, item in oxygen_items.items()
+                    if item.oxygen_interval is not None
+                },
             )
             return {"ingested_count": stored, "history": True}
         for recorded_at, mg_dl_int, arrow, rate, source in prepared_glucose:
@@ -2165,6 +2510,7 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
         websocket: WebSocket,
         user_name: str = "David",
         profile_id: UUID | None = None,
+        device: str | None = None,
     ) -> None:
         session_claims = None
         if app.state.auth_enforced:
@@ -2187,11 +2533,12 @@ def create_app(master_key_override: str | None = None) -> FastAPI:
         presence_user_id = actor_id
         presence_user = await app.state.repository.find_user_by_id(presence_user_id)
         member = PresenceMember(
-            user_id=session_claims.user_id if session_claims is not None else uuid4(),
+            user_id=actor_id,
             display_name=user_name,
             avatar_url=presence_user.avatar_url if presence_user is not None else None,
             viewing_profile_id=target_profile,
             role="owner" if actor_id == target_profile else "viewer",
+            device_kind=classify_presence_device(device, websocket.headers.get("user-agent")),
         )
         await app.state.ws_hub.connect(websocket, member)
         local_tz = str(app.state.tunables.get("profile.timezone", "America/New_York"))

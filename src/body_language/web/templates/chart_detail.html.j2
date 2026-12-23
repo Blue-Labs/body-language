@@ -54,7 +54,7 @@
 
   <p class="chart-share-url">Shareable URL: <a href="{{ explore.share_path }}" data-telemetry-id="chart-share-path">{{ explore.share_path }}</a></p>
 
-  <div id="explore-chart" class="{% if explore.kind == 'glucose' %}glucose-chart{% else %}range-chart{% endif %} chart-explore-plot" data-telemetry-id="explore-chart"></div>
+  <div id="explore-chart" class="{% if explore.kind == 'glucose' %}glucose-chart{% else %}range-chart{% endif %} chart-explore-plot" data-telemetry-id="explore-chart"{% if explore.kind == 'glucose' %} data-interactive-meals="true"{% endif %}></div>
   <script type="application/json" id="explore-chart-data">{{ chart_embed_json | safe }}</script>
   <script type="application/json" id="chart-explore-data">{{ explore_json | safe }}</script>
   <div class="glucose-legend" data-telemetry-id="explore-legend"></div>
@@ -64,6 +64,7 @@
     {% if explore.kind == 'glucose' %}
     <span>Time in range today <strong data-telemetry-id="glucose-tir-today">{% if explore.glucose_chart.tir_today_pct is not none %}{{ explore.glucose_chart.tir_today_pct }}%{% else %}—{% endif %}</strong></span>
     <span>Rolling 24h <strong data-telemetry-id="glucose-tir-24h">{% if explore.glucose_chart.tir_24h_pct is not none %}{{ explore.glucose_chart.tir_24h_pct }}%{% else %}—{% endif %}</strong></span>
+    <span>Calories today <strong data-telemetry-id="glucose-calories-today">{{ explore.glucose_chart.calories_today }}</strong></span>
     {% else %}
     <span data-telemetry-id="explore-today-wrap" {% if not explore.range_chart.show_today %}hidden{% endif %}>Today <strong data-telemetry-id="explore-today">{% if explore.range_chart.today_pct is not none %}{{ explore.range_chart.today_pct }}%{% else %}—{% endif %}</strong></span>
     <span><span data-telemetry-id="explore-chart-window-label">{{ explore.range_chart.window_label }}</span> <strong data-telemetry-id="explore-window">{% if explore.range_chart.window_pct is not none %}{{ explore.range_chart.window_pct }}%{% else %}—{% endif %}</strong></span>

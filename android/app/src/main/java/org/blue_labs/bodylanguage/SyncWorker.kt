@@ -1,6 +1,7 @@
 package org.blue_labs.bodylanguage
 
 import android.content.Context
+import android.util.Log
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -17,6 +18,7 @@ import kotlinx.coroutines.CancellationException
 
 private const val PERIODIC_SYNC = "bodylanguage-health-sync"
 private const val FOLLOW_UP_SYNC = "bodylanguage-health-sync-followup"
+private const val SAMSUNG_OXYGEN_SYNC = "bodylanguage-samsung-oxygen-sync"
 
 private fun syncConstraints(): Constraints =
     Constraints.Builder()
@@ -44,6 +46,33 @@ internal fun scheduleHealthSync(context: Context) {
         ExistingWorkPolicy.KEEP,
         followUpRequest(),
     )
+    if (SamsungOxygen.included) {
+        manager.enqueueUniquePeriodicWork(
+            SAMSUNG_OXYGEN_SYNC,
+            ExistingPeriodicWorkPolicy.KEEP,
+            PeriodicWorkRequestBuilder<SamsungOxygenWorker>(15, TimeUnit.MINUTES)
+                .setConstraints(syncConstraints())
+                .build(),
+        )
+    } else {
+        manager.cancelUniqueWork(SAMSUNG_OXYGEN_SYNC)
+    }
+}
+
+internal class SamsungOxygenWorker(context: Context, params: WorkerParameters) :
+    CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result = try {
+        SamsungOxygenSync(applicationContext).sync(force = false)
+        Result.success()
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: IOException) {
+        Log.w(HealthSync.TAG, "Samsung oxygen upload will retry")
+        Result.retry()
+    } catch (error: Exception) {
+        Log.w(HealthSync.TAG, "Samsung oxygen sync unavailable: ${error.javaClass.simpleName}")
+        Result.failure()
+    }
 }
 
 internal class SyncWorker(

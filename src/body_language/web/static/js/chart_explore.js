@@ -31,7 +31,9 @@ export class ChartExplore {
     if (!this.root || !this.explore) return;
 
     if (this.explore.kind === "glucose") {
-      this.glucoseChart = new GlucoseChart("#explore-chart", activity, "explore-chart-data");
+      this.glucoseChart = new GlucoseChart("#explore-chart", activity, "explore-chart-data", {
+        interactiveMeals: true,
+      });
     } else {
       this.rangeChart = new RangeChart({
         root: "#explore-chart",

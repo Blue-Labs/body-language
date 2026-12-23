@@ -1,4 +1,82 @@
 // Surgical DOM, UTC-to-Local Edge Formatter, Tunables Sync & Graceful Version Reload Event Bus
+const DEVICE_ICON_DESKTOP =
+  '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.4" y="2.1" width="13.2" height="8.6" rx="1.1" fill="currentColor"/><rect x="6.1" y="11" width="3.8" height="1.15" fill="currentColor"/><rect x="4.3" y="12.25" width="7.4" height="1.2" rx="0.4" fill="currentColor"/></svg>';
+const DEVICE_ICON_HANDHELD =
+  '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4.15" y="1.15" width="7.7" height="13.7" rx="1.55" fill="currentColor"/><rect x="6.55" y="12.55" width="2.9" height="0.85" rx="0.4" fill="oklch(0.16 0.03 240)"/></svg>';
+
+export function detectPresenceDevice() {
+  const ua = navigator.userAgent || "";
+  const mobileHint = navigator.userAgentData?.mobile;
+  const coarsePointer = window.matchMedia("(pointer: coarse)").matches;
+  const shortSide = Math.min(window.screen.width || 0, window.screen.height || 0);
+  const iPadOs = navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1;
+  const handheldUa = /Android|iPhone|iPad|iPod|Mobile|Tablet|Silk|Kindle/i.test(ua);
+  if (mobileHint === true || iPadOs || handheldUa || (coarsePointer && shortSide > 0 && shortSide <= 900)) {
+    return "handheld";
+  }
+  return "desktop";
+}
+
+function deviceCountPhrase(kind, count) {
+  const noun = kind === "handheld" ? "phone or tablet" : "desktop";
+  if (count === 1) return `1 ${noun}`;
+  return `${count} ${noun}s`;
+}
+
+function presenceTitle(member) {
+  const desktop = Number(member.devices?.desktop || 0);
+  const handheld = Number(member.devices?.handheld || 0);
+  const parts = [];
+  if (desktop) parts.push(deviceCountPhrase("desktop", desktop));
+  if (handheld) parts.push(deviceCountPhrase("handheld", handheld));
+  const deviceText = parts.length ? ` — ${parts.join(", ")}` : "";
+  return `${member.display_name} (${member.role})${deviceText}`;
+}
+
+function buildDeviceChip(kind, count) {
+  const chip = document.createElement("span");
+  chip.className = "presence-device-chip";
+  chip.dataset.device = kind;
+  chip.innerHTML = kind === "handheld" ? DEVICE_ICON_HANDHELD : DEVICE_ICON_DESKTOP;
+  if (count > 1) {
+    const tally = document.createElement("span");
+    tally.className = "presence-device-count";
+    tally.textContent = `x${count}`;
+    chip.append(tally);
+  }
+  return chip;
+}
+
+function paintDeviceRow(avatar, devices) {
+  avatar.querySelector(".presence-device-row")?.remove();
+  const desktop = Number(devices?.desktop || 0);
+  const handheld = Number(devices?.handheld || 0);
+  if (!desktop && !handheld) return;
+  const row = document.createElement("span");
+  row.className = "presence-device-row";
+  row.setAttribute("aria-hidden", "true");
+  if (desktop) row.append(buildDeviceChip("desktop", desktop));
+  if (handheld) row.append(buildDeviceChip("handheld", handheld));
+  avatar.append(row);
+}
+
+function buildPresenceAvatar(member) {
+  const badge = document.createElement("span");
+  badge.className = "presence-avatar";
+  badge.title = presenceTitle(member);
+  if (member.avatar_url) {
+    const photo = document.createElement("img");
+    photo.src = member.avatar_url;
+    photo.alt = "";
+    photo.referrerPolicy = "no-referrer";
+    badge.append(photo);
+  } else {
+    badge.textContent = String(member.display_name || "?").slice(0, 2).toUpperCase();
+  }
+  paintDeviceRow(badge, member.devices);
+  return badge;
+}
+
 export class TelemetryEventBus {
   static PENDING_UI_STATE_KEY = "bluelabs_pending_ui_state_v1";
 
@@ -248,23 +326,21 @@ export class TelemetryEventBus {
     // 4. Google Docs-style Top-Right Presence Avatar Strip
     if (packet.event_type === "presence_roster") {
       const strip = document.querySelector('[data-telemetry-id="presence-avatar-strip"]');
-      if (strip && Array.isArray(packet.value)) {
-        const nodes = packet.value.map((member) => {
-          const badge = document.createElement("span");
-          badge.className = "presence-avatar";
-          badge.title = `${member.display_name} (${member.role})`;
-          if (member.avatar_url) {
-            const photo = document.createElement("img");
-            photo.src = member.avatar_url;
-            photo.alt = "";
-            photo.referrerPolicy = "no-referrer";
-            badge.replaceChildren(photo);
-          } else {
-            badge.textContent = member.display_name.slice(0, 2).toUpperCase();
-          }
-          return badge;
-        });
-        strip.replaceChildren(...nodes);
+      const roster = Array.isArray(packet.value) ? packet.value : [];
+      const selfId = document.body?.dataset?.userId || "";
+      const selfMember = roster.find((member) => String(member.user_id) === selfId) || null;
+      const others = roster.filter((member) => String(member.user_id) !== selfId);
+      if (strip) {
+        strip.replaceChildren(...others.map((member) => buildPresenceAvatar(member)));
+      }
+      const selfAvatar = document.querySelector(".profile-avatar-wrapper .presence-avatar");
+      if (selfAvatar) {
+        if (selfMember) {
+          selfAvatar.title = presenceTitle(selfMember);
+          paintDeviceRow(selfAvatar, selfMember.devices);
+        } else {
+          paintDeviceRow(selfAvatar, null);
+        }
       }
     }
 
