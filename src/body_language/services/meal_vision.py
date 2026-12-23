@@ -3,7 +3,7 @@ and live portion ratio / per-item macro recalculator using HTTP/2 (http2=True).
 """
 
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 try:
@@ -16,10 +16,20 @@ from pydantic import BaseModel, Field
 from body_language.core.crypto import UTCModel
 
 type ImageClassification = Literal["NUTRITION_CHART", "FOOD_PHOTO", "MANUAL"]
+type GlycemicLoadBand = Literal["low", "medium", "high"]
+
+
+def glycemic_load_band(load: float) -> GlycemicLoadBand:
+    """Classifies a meal glycemic load with the usual 10 / 20 cut-points."""
+    if load <= 10.0:
+        return "low"
+    if load < 20.0:
+        return "medium"
+    return "high"
 
 
 class MealItemBreakdown(BaseModel):
-    """Single food item or nutrition line item with independent inclusion toggle."""
+    """Single food item or nutrition line item with independent inclusion toggle and quantity."""
 
     name: str
     estimated_grams: float = Field(..., ge=0.0)
@@ -28,6 +38,11 @@ class MealItemBreakdown(BaseModel):
     protein_g: float = Field(..., ge=0.0)
     fat_g: float = Field(..., ge=0.0)
     included: bool = True
+    quantity: float = Field(default=1.0, ge=0.0)
+    unit: str | None = None
+    glycemic_load: float | None = Field(default=None, ge=0.0)
+    category: str | None = None
+    variant: str | None = None
 
 
 class MealAnalysisResult(UTCModel):
@@ -41,6 +56,11 @@ class MealAnalysisResult(UTCModel):
     consumed_ratio: float = Field(default=1.0, ge=0.0, le=3.0)
     items: list[MealItemBreakdown]
     notes: str | None = None
+    glycemic_load: float | None = Field(default=None, ge=0.0)
+    glycemic_load_band: GlycemicLoadBand | None = None
+    ingest_order: list[str] = Field(default_factory=list)
+    elevated_glucose_hours: float | None = Field(default=None, ge=0.0)
+    glycemic_summary: str | None = None
 
     @property
     def base_totals(self) -> dict[str, float]:
@@ -63,6 +83,27 @@ class MealAnalysisResult(UTCModel):
             "effective_carbs_g": round(base["carbs_g"] * ratio, 2),
             "effective_protein_g": round(base["protein_g"] * ratio, 2),
             "effective_fat_g": round(base["fat_g"] * ratio, 2),
+        }
+
+    def glycemic_guidance(self) -> dict[str, Any]:
+        """Returns glycemic estimates scaled to the consumed portion and included items."""
+        ratio = self.consumed_ratio
+        active = [item for item in self.items if item.included]
+        item_loads = [item.glycemic_load for item in active if item.glycemic_load is not None]
+        if active and len(item_loads) == len(active):
+            load = round(sum(item_loads) * ratio, 1)
+        elif not active and any(item.glycemic_load is not None for item in self.items):
+            load = 0.0
+        else:
+            load = None if self.glycemic_load is None else round(self.glycemic_load * ratio, 1)
+        band = None if load is None else glycemic_load_band(load)
+        hours = self.elevated_glucose_hours
+        return {
+            "glycemic_load": load,
+            "glycemic_load_band": band,
+            "ingest_order": [step for step in self.ingest_order if step.strip()],
+            "elevated_glucose_hours": None if hours is None else round(hours, 2),
+            "glycemic_summary": self.glycemic_summary,
         }
 
     def adjust_portion(

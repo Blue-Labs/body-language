@@ -18,6 +18,7 @@ import json
 import math
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal, Protocol
+from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field
@@ -84,6 +85,43 @@ class ChartDot(UTCModel):
     marker: DotMarker
 
 
+class ChartMealItem(UTCModel):
+    name: str
+    estimated_grams: float = 0.0
+    calories: int = 0
+    carbs_g: float = 0.0
+    protein_g: float = 0.0
+    fat_g: float = 0.0
+    included: bool = True
+
+
+class ChartMeal(UTCModel):
+    """Saved meal shown on a glucose postprandial window."""
+
+    meal_id: UUID
+    recorded_at: datetime
+    has_image: bool = False
+    image_url: str | None = None
+    classification: str = "FOOD_PHOTO"
+    consumed_ratio: float = 1.0
+    calories: int = 0
+    carbs_g: float = 0.0
+    protein_g: float = 0.0
+    fat_g: float = 0.0
+    items: list[ChartMealItem] = Field(default_factory=list)
+    notes: str | None = None
+    glycemic_load: float | None = None
+    glycemic_load_band: str | None = None
+    ingest_order: list[str] = Field(default_factory=list)
+    elevated_glucose_hours: float | None = None
+    glycemic_summary: str | None = None
+
+
+class CalorieBalloonView(UTCModel):
+    recorded_at: datetime
+    calories: int
+
+
 class GlucoseChartView(UTCModel):
     floor_mg_dl: int
     ceiling_mg_dl: int
@@ -104,9 +142,12 @@ class GlucoseChartView(UTCModel):
     bands: list[ChartBand]
     dots: list[ChartDot]
     meal_times: list[datetime]
+    meals: list[ChartMeal] = Field(default_factory=list)
     postprandial_window_minutes: int
     tir_today_pct: int | None
     tir_24h_pct: int | None
+    calories_today: int = 0
+    calorie_balloons: list[CalorieBalloonView] = Field(default_factory=list)
     today_start: datetime
     range_note: str
     normal_fasting_low: int | None = None
@@ -471,6 +512,80 @@ def _local_zone(timezone_name: str) -> ZoneInfo:
         return ZoneInfo("America/New_York")
 
 
+def meal_history_since(window_start: datetime, timezone_name: str) -> datetime:
+    """Loads meals from local midnight of the first visible day."""
+    zone = _local_zone(timezone_name)
+    start = ensure_utc(window_start)
+    local_start = start.astimezone(zone)
+    return local_start.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
+
+
+def _meals_through(meals: list[ChartMeal], moment: datetime) -> list[ChartMeal]:
+    end = ensure_utc(moment)
+    return [meal for meal in meals if ensure_utc(meal.recorded_at) <= end]
+
+
+def _calories_today(meals: list[ChartMeal], today_start: datetime, moment: datetime) -> int:
+    start = ensure_utc(today_start)
+    end = ensure_utc(moment)
+    return sum(
+        max(0, int(meal.calories))
+        for meal in meals
+        if start <= ensure_utc(meal.recorded_at) <= end
+    )
+
+
+def _running_daily_calorie_totals(
+    meals: list[ChartMeal],
+    zone: ZoneInfo,
+) -> list[tuple[ChartMeal, int]]:
+    """Pairs each meal with the local-day calorie total after that meal."""
+    running: dict[date, int] = {}
+    totals: list[tuple[ChartMeal, int]] = []
+    for meal in sorted(meals, key=lambda item: ensure_utc(item.recorded_at)):
+        day = ensure_utc(meal.recorded_at).astimezone(zone).date()
+        running[day] = running.get(day, 0) + max(0, int(meal.calories))
+        totals.append((meal, running[day]))
+    return totals
+
+
+def _calorie_balloons(
+    meals: list[ChartMeal],
+    window_start: datetime,
+    window_end: datetime,
+    zone: ZoneInfo,
+    *,
+    axis: ChartAxis,
+    postprandial_window: timedelta,
+) -> list[CalorieBalloonView]:
+    """Pins running daily totals to meal times, or daily totals to midnight on long windows."""
+    start = ensure_utc(window_start)
+    end = ensure_utc(window_end)
+    visible_meals = _meals_through(meals, end)
+    if axis == "date":
+        by_day: dict[date, int] = {}
+        for meal, total in _running_daily_calorie_totals(visible_meals, zone):
+            by_day[ensure_utc(meal.recorded_at).astimezone(zone).date()] = total
+        balloons: list[CalorieBalloonView] = []
+        for day in sorted(by_day):
+            next_day = day + timedelta(days=1)
+            midnight = datetime(next_day.year, next_day.month, next_day.day, tzinfo=zone).astimezone(
+                UTC
+            )
+            pin = end if midnight > end else midnight
+            if pin < start or pin > end:
+                continue
+            balloons.append(CalorieBalloonView(recorded_at=pin, calories=by_day[day]))
+        return balloons
+
+    visible_from = start - postprandial_window
+    return [
+        CalorieBalloonView(recorded_at=ensure_utc(meal.recorded_at), calories=total)
+        for meal, total in _running_daily_calorie_totals(visible_meals, zone)
+        if visible_from <= ensure_utc(meal.recorded_at) <= end
+    ]
+
+
 def _is_postprandial(moment: datetime, meal_times: list[datetime], window: timedelta) -> bool:
     for meal in meal_times:
         if meal <= moment <= meal + window:
@@ -573,6 +688,78 @@ def _range_note(
     return f"{note} {tir}"
 
 
+def meal_photo_url(meal_id: UUID) -> str:
+    return f"/api/v1/meals/{meal_id}/photo"
+
+
+def chart_meal_from_record(
+    *,
+    meal_id: UUID,
+    recorded_at: datetime,
+    has_image: bool,
+    classification: str,
+    consumed_ratio: float,
+    base_calories: int,
+    base_carbs_g: float,
+    base_protein_g: float,
+    base_fat_g: float,
+    items_breakdown: list[dict[str, Any]],
+    notes: str | None,
+    glycemic_guidance: dict[str, Any] | None,
+) -> ChartMeal:
+    """Builds a chart meal from a saved log, scaling macros to the consumed portion."""
+    ratio = max(0.0, float(consumed_ratio))
+    guidance = glycemic_guidance or {}
+    items: list[ChartMealItem] = []
+    for raw in items_breakdown:
+        if not isinstance(raw, dict):
+            continue
+        name = str(raw.get("name") or "").strip()
+        if not name:
+            continue
+        items.append(
+            ChartMealItem(
+                name=name,
+                estimated_grams=float(raw.get("estimated_grams") or 0.0),
+                calories=int(raw.get("calories") or 0),
+                carbs_g=float(raw.get("carbs_g") or 0.0),
+                protein_g=float(raw.get("protein_g") or 0.0),
+                fat_g=float(raw.get("fat_g") or 0.0),
+                included=bool(raw.get("included", True)),
+            )
+        )
+    load = guidance.get("glycemic_load")
+    hours = guidance.get("elevated_glucose_hours")
+    order = guidance.get("ingest_order") or []
+    return ChartMeal(
+        meal_id=meal_id,
+        recorded_at=ensure_utc(recorded_at),
+        has_image=has_image,
+        image_url=meal_photo_url(meal_id) if has_image else None,
+        classification=classification or "FOOD_PHOTO",
+        consumed_ratio=round(ratio, 2),
+        calories=round(base_calories * ratio),
+        carbs_g=round(float(base_carbs_g) * ratio, 2),
+        protein_g=round(float(base_protein_g) * ratio, 2),
+        fat_g=round(float(base_fat_g) * ratio, 2),
+        items=items,
+        notes=notes,
+        glycemic_load=None if load is None else float(load),
+        glycemic_load_band=(
+            None
+            if guidance.get("glycemic_load_band") is None
+            else str(guidance["glycemic_load_band"])
+        ),
+        ingest_order=[str(step) for step in order if str(step).strip()],
+        elevated_glucose_hours=None if hours is None else float(hours),
+        glycemic_summary=(
+            None
+            if guidance.get("glycemic_summary") in {None, ""}
+            else str(guidance["glycemic_summary"])
+        ),
+    )
+
+
 def build_glucose_chart(
     *,
     samples: list[GlucoseSample],
@@ -584,6 +771,7 @@ def build_glucose_chart(
     now: datetime,
     chart_hours: int | None = None,
     sample_interval_minutes: int | None = None,
+    meals: list[ChartMeal] | None = None,
 ) -> GlucoseChartView:
     moment = ensure_utc(now)
     zone = _local_zone(timezone_name)
@@ -606,7 +794,9 @@ def build_glucose_chart(
         ),
         key=lambda sample: sample.recorded_at,
     )
-    meals = sorted({ensure_utc(meal) for meal in meal_times})
+    chart_meals = sorted(meals or [], key=lambda meal: meal.recorded_at)
+    meal_moments = [meal.recorded_at for meal in chart_meals] if chart_meals else list(meal_times)
+    meals_utc = sorted({ensure_utc(meal) for meal in meal_moments})
     window = timedelta(minutes=settings.postprandial_window_minutes)
     window_start = moment - timedelta(hours=hours)
     chart_samples = bucket_samples(
@@ -615,7 +805,7 @@ def build_glucose_chart(
     )
     dots: list[ChartDot] = []
     for sample in chart_samples:
-        postprandial = _is_postprandial(sample.recorded_at, meals, window)
+        postprandial = _is_postprandial(sample.recorded_at, meals_utc, window)
         in_range = _value_in_range(sample.value_mg_dl, postprandial, bands)
         dots.append(
             ChartDot(
@@ -626,7 +816,12 @@ def build_glucose_chart(
                 marker=_dot_marker(sample.value_mg_dl, postprandial, bands, status, normal_bands),
             )
         )
-    visible_meals = [meal for meal in meals if window_start - window <= meal <= moment]
+    visible_meals = [meal for meal in meals_utc if window_start - window <= meal <= moment]
+    visible_chart_meals = [
+        meal
+        for meal in chart_meals
+        if window_start - window <= ensure_utc(meal.recorded_at) <= moment
+    ]
     pp_label = (
         f"Postprandial <{bands.postprandial_high}"
         if bands.postprandial_low is None
@@ -667,12 +862,13 @@ def build_glucose_chart(
         ],
         dots=dots,
         meal_times=visible_meals,
+        meals=visible_chart_meals,
         postprandial_window_minutes=settings.postprandial_window_minutes,
         tir_today_pct=_tir_percent(
             normalized,
             today_start,
             moment,
-            meals,
+            meals_utc,
             bands,
             interval,
             window,
@@ -681,10 +877,19 @@ def build_glucose_chart(
             normalized,
             moment - timedelta(hours=24),
             moment,
-            meals,
+            meals_utc,
             bands,
             interval,
             window,
+        ),
+        calories_today=_calories_today(chart_meals, today_start, moment),
+        calorie_balloons=_calorie_balloons(
+            chart_meals,
+            window_start,
+            moment,
+            zone,
+            axis="date" if hours > 48 else "time",
+            postprandial_window=window,
         ),
         today_start=today_start,
         range_note=_range_note(age, status, settings),

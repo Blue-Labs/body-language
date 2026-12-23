@@ -106,8 +106,11 @@ class VitalSubscriber:
                 domain=domain,
                 value=value,
                 unit=unit,
-                recorded_at=observation.recorded_at,
-                extra={"source": observation.source, "device_id": observation.device_id},
+                recorded_at=snap.watch_steps_recorded_at if metric == "steps" else observation.recorded_at,
+                extra={
+                    "source": snap.watch_steps_source if metric == "steps" else observation.source,
+                    "device_id": observation.device_id,
+                },
             ),
         )
 

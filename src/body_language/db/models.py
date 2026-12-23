@@ -57,6 +57,12 @@ class UserModel(Base):
     glycemic_status: Mapped[str] = mapped_column(
         String(16), nullable=False, default="normal", server_default="normal"
     )
+    meal_memory_days: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=14, server_default="14"
+    )
+    nutrition_standard: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="auto", server_default="auto"
+    )
 
     theme_name: Mapped[str] = mapped_column(String(32), nullable=False, default="future-medicine")
     color_scheme_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="device")
@@ -187,6 +193,21 @@ class TelemetryVitalModel(Base):
     value: Mapped[float] = mapped_column(Double, nullable=False)
     unit: Mapped[str] = mapped_column(String(16), nullable=False)
     source: Mapped[str] = mapped_column(String(32), nullable=False, default="galaxy_watch_9")
+    oxygen_interval: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    samsung_oxygen_uid: Mapped[str | None] = mapped_column(String(128))
+
+
+class SamsungOxygenRevisionModel(Base):
+    """Newest accepted SDK change for each Samsung oxygen record, including deletions."""
+
+    __tablename__ = "samsung_oxygen_revisions"
+
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    uid: Mapped[str] = mapped_column(String(128), primary_key=True)
+    changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    deleted: Mapped[bool] = mapped_column(Boolean, nullable=False)
 
 
 class TelemetryScaleModel(Base):
@@ -252,3 +273,8 @@ class MealModel(Base):
         JSONB, nullable=False, default=list
     )
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    glycemic_guidance: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict
+    )
+    image_bytes: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    image_mime: Mapped[str | None] = mapped_column(String(64), nullable=True)

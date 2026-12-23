@@ -6,9 +6,11 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.PermissionController
@@ -26,6 +28,7 @@ import kotlinx.coroutines.withContext
 internal class MainActivity : AppCompatActivity() {
     private var backfillJob: Job? = null
     private var syncJob: Job? = null
+    private var samsungOxygenJob: Job? = null
     private val permissionLauncher = registerForActivityResult(
         PermissionController.createRequestPermissionResultContract(),
     ) { granted ->
@@ -45,8 +48,7 @@ internal class MainActivity : AppCompatActivity() {
                 status("The server address has to start with https://")
                 return@setOnClickListener
             }
-            GatewayStore.setServerBase(this, entered)
-            GatewayStore.setIngestToken(this, ingestToken.text.toString())
+            GatewayStore.setSyncDestination(this, entered, ingestToken.text.toString())
             status("Server saved. $entered")
         }
         findViewById<Button>(R.id.allow).setOnClickListener {
@@ -54,6 +56,10 @@ internal class MainActivity : AppCompatActivity() {
         }
         findViewById<Button>(R.id.sync).setOnClickListener {
             startSync()
+        }
+        findViewById<Button>(R.id.samsung_oxygen).apply {
+            visibility = if (SamsungOxygen.included) View.VISIBLE else View.GONE
+            setOnClickListener { importSamsungOxygen() }
         }
         findViewById<Button>(R.id.backfill).setOnClickListener {
             startBackfill(forceFull = !GatewayStore.historyRunning(this))
@@ -113,6 +119,42 @@ internal class MainActivity : AppCompatActivity() {
                 throw error
             } catch (error: Exception) {
                 status(error.message ?: "Sync failed")
+            }
+        }
+    }
+
+    private fun importSamsungOxygen() {
+        if (samsungOxygenJob?.isActive == true) return
+        samsungOxygenJob = lifecycleScope.launch {
+            try {
+                if (!SamsungOxygen.requestPermission(this@MainActivity)) {
+                    status("Allow Samsung Health blood oxygen read access to import the sleep series.")
+                    return@launch
+                }
+                status("Importing Samsung Health sleep oxygen…")
+                val count = SamsungOxygenSync(applicationContext).sync(force = true)
+                status(when (count) {
+                    null -> "Samsung Health blood oxygen access is off."
+                    0 -> "No new Samsung Health sleep oxygen intervals to import."
+                    else -> "Synced $count Samsung Health sleep oxygen intervals."
+                })
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                val resolve = SamsungOxygen.resolution(this@MainActivity, error)
+                if (resolve == null) {
+                    status(error.message ?: "Samsung Health sleep oxygen import failed.")
+                } else {
+                    status("Samsung Health needs attention before it can share sleep oxygen.")
+                    AlertDialog.Builder(this@MainActivity)
+                        .setMessage("Open Samsung Health setup to fix this, then retry the import.")
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setPositiveButton(android.R.string.ok) { _, _ ->
+                            runCatching { resolve() }.onFailure {
+                                status("Open Samsung Health and check that it is installed, enabled, and up to date.")
+                            }
+                        }.show()
+                }
             }
         }
     }

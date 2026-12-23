@@ -18,6 +18,13 @@ from pydantic import Field
 
 from body_language.core.crypto import UTCModel, ensure_utc
 from body_language.core.glucose_chart import completed_age
+from body_language.core.oxygen import OxygenInterval
+from body_language.core.steps import (
+    STEP_SOURCE_PRIORITY,
+    StepReading,
+    best_step_reading,
+    step_channels,
+)
 from body_language.core.tunables import TunableEntry
 
 type DotMarker = Literal["in_range", "caution", "out_of_range"]
@@ -33,6 +40,8 @@ class TunableLookup(Protocol):
 class TimedSample(UTCModel):
     recorded_at: datetime
     value: float
+    source: str = ""
+    oxygen_interval: OxygenInterval | None = None
 
 
 class ContextSample(UTCModel):
@@ -62,6 +71,7 @@ class RangeDotView(UTCModel):
     marker: DotMarker
     context: str = ""
     series: str = ""
+    oxygen_interval: OxygenInterval | None = None
 
 
 class ChartSeriesView(UTCModel):
@@ -648,11 +658,19 @@ def _window_samples(
     interval_minutes: int,
 ) -> list[TimedSample]:
     windowed = [
-        TimedSample(recorded_at=sample.recorded_at, value=float(sample.value))
+        sample
         for sample in samples
-        if start <= ensure_utc(sample.recorded_at) <= end
+        if (
+            sample.oxygen_interval.start <= end and sample.oxygen_interval.end >= start
+            if sample.oxygen_interval is not None
+            else start <= sample.recorded_at <= end
+        )
     ]
-    return _bucket(windowed, interval_minutes)
+    points = _bucket(
+        [sample for sample in windowed if sample.oxygen_interval is None], interval_minutes
+    )
+    intervals = [sample for sample in windowed if sample.oxygen_interval is not None]
+    return sorted(points + intervals, key=lambda sample: sample.recorded_at)
 
 
 def _percent_in_range(samples: list[TimedSample], classify) -> int | None:
@@ -711,7 +729,7 @@ def _step_rate_series(
     step_min = max(1, interval_minutes)
     margin = timedelta(minutes=step_min * 2)
     scoped = [
-        TimedSample(recorded_at=ensure_utc(sample.recorded_at), value=float(sample.value))
+        sample
         for sample in steps
         if window_start - margin <= ensure_utc(sample.recorded_at) <= window_end
     ]
@@ -738,7 +756,11 @@ def _step_rate_series(
             continue
         delta = current.value - previous.value
         if delta < 0:
-            rate = current.value / max(minutes, float(step_min)) if current.value <= 500 else 0.0
+            rate = (
+                current.value / max(minutes, float(step_min))
+                if current.value <= 500 and current.source not in STEP_SOURCE_PRIORITY
+                else 0.0
+            )
         else:
             rate = delta / max(minutes, float(step_min))
         clamped = round(min(220.0, max(0.0, rate)), 1)
@@ -760,17 +782,26 @@ def running_daily_step_totals(
     steps: list[TimedSample],
     timezone_name: str,
 ) -> list[TimedSample]:
-    """Turns mixed device totals into a daily high-water mark that never drops."""
+    """Track the larger of the watch and preferred phone totals on each local day."""
     zone = _zone(timezone_name)
-    ordered = sorted(steps, key=lambda sample: ensure_utc(sample.recorded_at))
-    running: dict[date, float] = {}
+    by_day: dict[date, list[TimedSample]] = {}
+    for sample in sorted(steps, key=lambda sample: sample.recorded_at):
+        day = sample.recorded_at.astimezone(zone).date()
+        by_day.setdefault(day, []).append(sample)
     totals: list[TimedSample] = []
-    for sample in ordered:
-        moment = ensure_utc(sample.recorded_at)
-        local_day = moment.astimezone(zone).date()
-        high = max(running.get(local_day, 0.0), float(sample.value))
-        running[local_day] = high
-        totals.append(TimedSample(recorded_at=moment, value=high))
+    for samples in by_day.values():
+        readings = [StepReading(sample.recorded_at, sample.value, sample.source) for sample in samples]
+        channels = step_channels({reading.channel for reading in readings})
+        current: dict[str, StepReading] = {}
+        for reading in readings:
+            channel = reading.channel
+            if channel not in channels:
+                continue
+            previous = current.get(channel)
+            if previous is None or reading.channel_order >= previous.channel_order:
+                current[channel] = reading
+            best = best_step_reading(current)
+            totals.append(TimedSample(recorded_at=reading.recorded_at, value=best.value, source=best.source))
     return totals
 
 
@@ -803,13 +834,11 @@ def _step_day_balloons(
         if moment > end:
             continue
         local_day = moment.astimezone(zone).date()
-        by_day.setdefault(local_day, []).append(
-            TimedSample(recorded_at=moment, value=float(sample.value))
-        )
+        by_day.setdefault(local_day, []).append(sample)
     balloons: list[StepDayBalloonView] = []
     for day in sorted(by_day):
         day_samples = by_day[day]
-        total = int(round(max(sample.value for sample in day_samples)))
+        total = int(round(max(day_samples, key=lambda sample: sample.recorded_at).value))
         if total < 0:
             continue
         next_day = day + timedelta(days=1)
@@ -939,6 +968,7 @@ def _chart(
                 in_range=classify(sample) == "in_range",
                 marker=classify(sample),
                 context="" if detail is None else detail(sample),
+                oxygen_interval=sample.oxygen_interval,
             )
             for sample in chart_samples
         ],
@@ -1126,7 +1156,9 @@ def build_vital_charts(
     age = completed_age(birth_date, today)
     hr_low, hr_high, hr_group = resting_heart_rate_band(birth_date, today, settings)
     age_text = "Birthday not set" if birth_date is None else f"Age {age}"
-    step_samples = running_daily_step_totals(steps or [], timezone_name)
+    step_samples = running_daily_step_totals(
+        [sample for sample in steps or [] if sample.recorded_at <= moment], timezone_name
+    )
     context_samples = context or []
     hr_max = max_heart_rate(age)
     walk_ceiling = _zone_ceiling("walking", hr_high, hr_max, settings)
@@ -1263,7 +1295,8 @@ def build_vital_charts(
         range_note=(
             f"Normal oxygen saturation is {settings.spo2_normal_low}–{settings.spo2_normal_high}%. "
             f"{settings.spo2_low}–{settings.spo2_normal_low - 1}% is low. "
-            f"Below {settings.spo2_low}% is hypoxemia."
+            f"Below {settings.spo2_low}% is hypoxemia. "
+            "Samsung sleep readings show interval SpO₂ values and min–max ranges."
         ),
         rolling_start=spo2_rolling,
     )

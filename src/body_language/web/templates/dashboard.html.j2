@@ -19,6 +19,7 @@
   <div class="glucose-meta">
     <span>Time in range today <strong data-telemetry-id="glucose-tir-today">{% if glucose_chart.tir_today_pct is not none %}{{ glucose_chart.tir_today_pct }}%{% else %}—{% endif %}</strong></span>
     <span>Rolling 24h <strong data-telemetry-id="glucose-tir-24h">{% if glucose_chart.tir_24h_pct is not none %}{{ glucose_chart.tir_24h_pct }}%{% else %}—{% endif %}</strong></span>
+    <span>Calories today <strong data-telemetry-id="glucose-calories-today">{{ glucose_chart.calories_today }}</strong></span>
   </div>
   <p class="glucose-note" data-telemetry-id="glucose-range-note">{{ glucose_chart.range_note }}</p>
 </section>

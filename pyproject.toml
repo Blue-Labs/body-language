@@ -1,6 +1,6 @@
 [project]
 name = "body-language"
-version = "0.5.60"
+version = "0.5.69"
 description = "Blue Labs Unified Local Telemetry, Biometric Analytics & Futuristic Medical HUD"
 readme = "README.md"
 requires-python = ">=3.14,<3.16"

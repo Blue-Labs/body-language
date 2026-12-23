@@ -5,6 +5,7 @@
     <string name="server_hint">https://bodylanguage.blue-labs.org</string>
     <string name="allow_health">Allow health data</string>
     <string name="sync_now">Sync now</string>
+    <string name="samsung_oxygen_import">Import Samsung sleep oxygen</string>
     <string name="backfill_history">Backfill history</string>
     <string name="save_server">Save server</string>
     <string name="ingest_token_hint">Phone ingest token from Security</string>
@@ -17,5 +18,5 @@
     <string name="hud_url">https://bodylanguage.blue-labs.org</string>
     <string name="privacy_policy">Privacy policy</string>
     <string name="privacy_url">https://bodylanguage.blue-labs.org/privacy</string>
-    <string name="privacy_body">Body Language reads heart rate, resting heart rate, oxygen saturation, steps, skin temperature, body temperature, blood glucose, and blood pressure that Health Connect already has from your phone, watch, Samsung Health, or Google Health. It sends those readings only to your Body Language server. It does not sell them, share them with anyone else, or use them for advertising. Full policy: https://bodylanguage.blue-labs.org/privacy</string>
+    <string name="privacy_body">Body Language reads heart rate, resting heart rate, oxygen saturation, steps, skin temperature, body temperature, blood glucose, and blood pressure that Health Connect already has from your phone, watch, Samsung Health, or Google Health. The HUD can open the camera or photo library when you log a meal. It sends those readings and meal photos only to your Body Language server. It does not sell them, share them with anyone else, or use them for advertising. Full policy: https://bodylanguage.blue-labs.org/privacy</string>
 </resources>

@@ -300,6 +300,16 @@
     height: 100%;
   }
 
+  .glucose-chart .postprandial-window {
+    pointer-events: none;
+  }
+
+  .meal-window-hit:hover,
+  .meal-window-hit:focus-visible {
+    background: oklch(from var(--accent-primary) l c h / 0.08);
+    outline: none;
+  }
+
   a.chart-drill:hover .glucose-chart,
   a.chart-drill:hover .range-chart {
     border-color: var(--accent-primary);
@@ -382,6 +392,7 @@
   .range-chart,
   .glucose-chart {
     display: block;
+    position: relative;
     width: 100%;
     max-width: 100%;
     min-width: 0;
@@ -390,6 +401,16 @@
     background: oklch(from var(--surface-bg) l c h / 0.45);
     border: 1px solid var(--surface-border);
     overflow: hidden;
+  }
+
+  .meal-window-hit {
+    position: absolute;
+    z-index: 2;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
   }
 
   .range-chart {
@@ -402,6 +423,11 @@
 
   .glucose-swatch.steps-day {
     background: oklch(0.86 0.23 145);
+    border-radius: 0.2rem;
+  }
+
+  .glucose-swatch.calories-day {
+    background: oklch(0.84 0.16 75);
     border-radius: 0.2rem;
   }
 
@@ -547,8 +573,8 @@
     align-items: center;
 
     & .presence-avatar {
-      width: 2rem;
-      height: 2rem;
+      width: 2.55rem;
+      height: 2.55rem;
       border-radius: 999px;
       border: 2px solid var(--accent-primary);
       background: var(--surface-elevated);
@@ -561,6 +587,7 @@
       margin-left: -0.45rem;
       box-shadow: 0 0 10px var(--accent-glow);
       overflow: hidden;
+      position: relative;
 
       & img {
         width: 100%;
@@ -569,6 +596,45 @@
         display: block;
       }
     }
+  }
+
+  .presence-avatar .presence-device-row {
+    position: absolute;
+    left: 50%;
+    bottom: 0.3rem;
+    transform: translateX(-50%);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.1rem;
+    max-width: calc(100% - 0.22rem);
+    padding: 0.04rem 0.12rem 0.05rem;
+    border-radius: 999px;
+    background: oklch(0.12 0.03 240 / 0.68);
+    pointer-events: none;
+    z-index: 1;
+  }
+
+  .presence-device-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.02rem;
+    color: oklch(0.97 0.02 192);
+    line-height: 1;
+  }
+
+  .presence-device-chip svg {
+    width: 0.5rem;
+    height: 0.5rem;
+    display: block;
+    flex: 0 0 auto;
+  }
+
+  .presence-device-count {
+    font-size: 0.4rem;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    color: oklch(0.97 0.02 192);
   }
 
   .profile-view-selector {
@@ -638,8 +704,8 @@
     gap: 0.35rem;
 
     & .presence-avatar {
-      width: 2rem;
-      height: 2rem;
+      width: 2.55rem;
+      height: 2.55rem;
       border-radius: 999px;
       border: 2px solid var(--accent-primary);
       background: var(--surface-elevated);
@@ -650,6 +716,7 @@
       align-items: center;
       justify-content: center;
       overflow: hidden;
+      position: relative;
       box-shadow: 0 0 10px var(--accent-glow);
 
       & img {
@@ -831,8 +898,10 @@
   }
 
   .meal-photo-btn {
+    position: relative;
     display: inline-flex;
     align-items: center;
+    overflow: hidden;
     border: 1px solid var(--accent-primary);
     border-radius: 0.45rem;
     padding: 0.45rem 0.8rem;
@@ -844,10 +913,11 @@
 
   .meal-photo-file {
     position: absolute;
-    inline-size: 1px;
-    block-size: 1px;
+    inset: 0;
+    inline-size: 100%;
+    block-size: 100%;
     opacity: 0;
-    overflow: hidden;
+    cursor: pointer;
   }
 
   .meal-photo-preview {
@@ -895,8 +965,145 @@
     margin: 0.5rem 0;
   }
 
+  .meal-usual-section {
+    margin-bottom: 0.75rem;
+  }
+
+  .meal-section-label {
+    margin: 0 0 0.35rem;
+    font-size: 0.84rem;
+    color: var(--text-muted);
+  }
+
+  .meal-usual-btn {
+    border: 1px solid oklch(from var(--accent-primary) l c h / 0.45);
+    border-radius: 0.45rem;
+    padding: 0.35rem 0.65rem;
+    font-size: 0.86rem;
+    text-align: left;
+  }
+
   .meal-item-list {
     margin: 0 0 0.75rem 1.1rem;
+    font-size: 0.88rem;
+  }
+
+  dialog.meal-logger-overlay .meal-item-list {
+    list-style: none;
+    padding: 0;
+    margin: 0 0 0.75rem;
+    display: grid;
+    gap: 0.45rem;
+  }
+
+  .meal-item-row {
+    padding: 0.5rem 0.6rem;
+    border: 1px solid var(--surface-border);
+    border-radius: 0.55rem;
+    background: oklch(from var(--surface-bg) l c h / 0.55);
+    display: grid;
+    gap: 0.4rem;
+  }
+
+  .meal-item-excluded {
+    opacity: 0.52;
+  }
+
+  .meal-item-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 0.35rem 0.75rem;
+  }
+
+  .meal-item-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    cursor: pointer;
+  }
+
+  .meal-item-macros {
+    font-size: 0.82rem;
+    color: var(--text-muted);
+  }
+
+  .meal-item-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+  }
+
+  .meal-qty-stepper {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    border: 1px solid var(--surface-border);
+    border-radius: 0.4rem;
+    padding: 0.1rem 0.25rem;
+  }
+
+  .meal-qty-btn,
+  .meal-remove-btn {
+    padding: 0.15rem 0.45rem;
+    line-height: 1.1;
+  }
+
+  .meal-qty-value {
+    min-width: 3.1rem;
+    text-align: center;
+    font-size: 0.84rem;
+  }
+
+  .meal-swap-select {
+    flex: 1 1 9rem;
+    min-width: 8rem;
+    font-size: 0.84rem;
+    padding: 0.25rem 0.4rem;
+  }
+
+  .meal-staple-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-bottom: 0.75rem;
+  }
+
+  .meal-staple-row select {
+    flex: 1 1 12rem;
+    min-width: 10rem;
+    padding: 0.35rem 0.5rem;
+  }
+
+  .meal-item-saved {
+    margin-left: 1.1rem;
+    list-style: disc;
+  }
+
+  .meal-glycemic {
+    margin: 0.35rem 0 0.85rem;
+    padding: 0.7rem 0.8rem;
+    border: 1px solid oklch(from var(--accent-primary) l c h / 0.35);
+    border-radius: 0.7rem;
+  }
+
+  .meal-glycemic h4 {
+    margin: 0 0 0.4rem;
+    font-size: 0.95rem;
+  }
+
+  .meal-glycemic-load,
+  .meal-glycemic-duration,
+  .meal-glycemic-order-label,
+  .meal-glycemic-summary {
+    margin: 0.25rem 0;
+    font-size: 0.9rem;
+  }
+
+  .meal-ingest-order {
+    margin: 0.25rem 0 0.45rem 1.2rem;
     font-size: 0.88rem;
   }
 }
@@ -1036,6 +1243,118 @@
     display: grid;
     gap: 0.25rem;
     margin-bottom: 0.55rem;
+  }
+}
+
+@layer overlays {
+  .meal-window-hover {
+    position: fixed;
+    z-index: 40;
+    display: flex;
+    gap: 0.65rem;
+    align-items: center;
+    max-width: min(22rem, calc(100vw - 1.5rem));
+    padding: 0.55rem 0.7rem;
+    border: 1px solid var(--surface-border);
+    border-radius: 0.7rem;
+    background: var(--surface-elevated);
+    color: var(--text-primary);
+    box-shadow: 0 12px 32px oklch(0 0 0 / 0.4);
+    pointer-events: none;
+  }
+
+  .meal-window-hover strong {
+    display: block;
+    font-size: 0.78rem;
+  }
+
+  .meal-window-hover p {
+    margin: 0.15rem 0 0;
+    font-size: 0.8rem;
+    color: var(--text-muted);
+  }
+
+  .meal-window-hover-photo,
+  .meal-window-drawer-photo,
+  .meal-photo-fallback {
+    display: block;
+    object-fit: cover;
+    background: oklch(from var(--accent-primary) l c h / 0.18);
+    border: 1px solid var(--surface-border);
+  }
+
+  .meal-window-hover-photo,
+  .meal-window-hover .meal-photo-fallback {
+    width: 3.4rem;
+    height: 3.4rem;
+    border-radius: 0.45rem;
+    flex: 0 0 auto;
+  }
+
+  .meal-window-drawer-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 45;
+    background: oklch(from var(--surface-bg) calc(l * 0.4) c h / 0.55);
+    backdrop-filter: blur(10px);
+  }
+
+  .meal-window-drawer {
+    position: fixed;
+    top: 0;
+    right: 0;
+    z-index: 46;
+    width: min(28rem, 100vw);
+    height: 100vh;
+    overflow: auto;
+    padding: 1.1rem 1.15rem 1.5rem;
+    background: var(--surface-elevated);
+    color: var(--text-primary);
+    border-left: 1px solid var(--surface-border);
+    box-shadow: -18px 0 48px oklch(0 0 0 / 0.4);
+    transform: translateX(100%);
+    transition: transform 160ms ease;
+  }
+
+  .meal-window-drawer.is-open {
+    transform: translateX(0);
+  }
+
+  .meal-window-drawer-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 0.85rem;
+    padding-bottom: 0.55rem;
+    border-bottom: 1px solid var(--surface-border);
+  }
+
+  .meal-window-drawer-header h3,
+  .meal-window-drawer-body h4 {
+    margin: 0;
+  }
+
+  .meal-window-drawer-photo,
+  .meal-window-drawer .meal-photo-fallback {
+    width: 100%;
+    max-height: 280px;
+    border-radius: 0.75rem;
+    margin-bottom: 0.85rem;
+  }
+
+  .meal-window-drawer .meal-photo-fallback {
+    min-height: 140px;
+  }
+
+  .meal-window-drawer-when,
+  .meal-window-drawer-body p {
+    margin: 0.35rem 0;
+    font-size: 0.92rem;
+  }
+
+  .meal-window-drawer-body h4 {
+    margin: 0.85rem 0 0.35rem;
+    font-size: 0.95rem;
   }
 }
 

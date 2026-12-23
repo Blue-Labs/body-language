@@ -5,22 +5,22 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Body Language</title>
   <link rel="preload" href="/static/css/themes.css?v={{ app_version | default('0.5.0') }}" as="style">
-  <link rel="modulepreload" href="/static/js/activity_indicator.js">
-  <link rel="modulepreload" href="/static/js/bus.js">
-  <link rel="modulepreload" href="/static/js/offline_queue.js">
+  <link rel="modulepreload" href="/static/js/activity_indicator.js?v={{ app_version | default('0.5.0') }}">
+  <link rel="modulepreload" href="/static/js/bus.js?v={{ app_version | default('0.5.0') }}">
+  <link rel="modulepreload" href="/static/js/offline_queue.js?v={{ app_version | default('0.5.0') }}">
   <link rel="stylesheet" href="/static/css/themes.css?v={{ app_version | default('0.5.0') }}">
   <script type="importmap">
   {
     "imports": {
-      "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
-      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+      "three": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/",
       "/static/js/glucose_chart.js": "/static/js/glucose_chart.js?v={{ app_version | default('0.5.0') }}",
       "/static/js/range_chart.js": "/static/js/range_chart.js?v={{ app_version | default('0.5.0') }}"
     }
   }
   </script>
 </head>
-<body class="hud-shell" data-app-version="{{ app_version | default('0.5.0') }}" data-view-profile-id="{{ view_profile_id | default('') }}">
+<body class="hud-shell" data-app-version="{{ app_version | default('0.5.0') }}" data-view-profile-id="{{ view_profile_id | default('') }}" data-user-id="{{ user_id | default('') }}">
   <!-- Unified Structural Header -->
   <header class="hud-header">
     <div class="brand-cluster">
@@ -53,7 +53,7 @@
 
       <!-- User Profile Avatar + Key Expiration Alert Badge + Vertical Tri-Dot Kebab -->
       <div class="profile-avatar-wrapper">
-        <span class="presence-avatar" title="{{ user_display_name | default('Operator') }}">
+        <span class="presence-avatar" data-presence-self="true" title="{{ user_display_name | default('Operator') }}">
           {% if user_avatar_url %}
           <img src="{{ user_avatar_url }}" alt="" referrerpolicy="no-referrer">
           {% else %}
@@ -140,6 +140,25 @@
             <option value="normal" {% if (user_glycemic_status | default('normal')) == 'normal' %}selected{% endif %}>Normal</option>
             <option value="prediabetes" {% if (user_glycemic_status | default('normal')) == 'prediabetes' %}selected{% endif %}>Pre-diabetes</option>
             <option value="diabetic" {% if (user_glycemic_status | default('normal')) == 'diabetic' %}selected{% endif %}>Diabetic</option>
+          </select>
+        </label>
+      </p>
+      <p style="margin-bottom: 0.75rem;">
+        <label>Meal memory:
+          <select name="meal_memory_days" id="profile-meal-memory-days">
+            <option value="0" {% if (user_meal_memory_days | default(14)) == 0 %}selected{% endif %}>Off</option>
+            <option value="7" {% if (user_meal_memory_days | default(14)) == 7 %}selected{% endif %}>7 days</option>
+            <option value="14" {% if (user_meal_memory_days | default(14)) == 14 %}selected{% endif %}>14 days</option>
+            <option value="30" {% if (user_meal_memory_days | default(14)) == 30 %}selected{% endif %}>30 days</option>
+            <option value="60" {% if (user_meal_memory_days | default(14)) == 60 %}selected{% endif %}>60 days</option>
+            <option value="90" {% if (user_meal_memory_days | default(14)) == 90 %}selected{% endif %}>90 days</option>
+          </select>
+        </label>
+        <label style="margin-left: 0.75rem;">Nutrition values:
+          <select name="nutrition_standard" id="profile-nutrition-standard">
+            <option value="auto" {% if (user_nutrition_standard | default('auto')) == 'auto' %}selected{% endif %}>Auto</option>
+            <option value="USDA" {% if (user_nutrition_standard | default('auto')) == 'USDA' %}selected{% endif %}>USDA (US)</option>
+            <option value="CFIA" {% if (user_nutrition_standard | default('auto')) == 'CFIA' %}selected{% endif %}>CFIA (Canada)</option>
           </select>
         </label>
       </p>
@@ -330,8 +349,12 @@
         Choose photo
         <input type="file" id="meal-photo-library" class="meal-photo-file" accept="image/*,.heic,.heif">
       </label>
-      <button type="button" id="meal-photo-reset" class="kebab-trigger" hidden>New photo</button>
+      <button type="button" id="meal-photo-reset" class="kebab-trigger" hidden>New meal</button>
     </div>
+    <section id="meal-usual-section" class="meal-usual-section" hidden>
+      <p class="meal-section-label">Log a usual meal (1 tap):</p>
+      <div id="meal-usual-row" class="meal-choice-row"></div>
+    </section>
     <img id="meal-photo-preview" class="meal-photo-preview" alt="" hidden>
     <div id="meal-chat" class="meal-chat" hidden></div>
     <div id="meal-choice-row" class="meal-choice-row" hidden></div>
@@ -339,8 +362,21 @@
       <input type="text" id="meal-reply-input" maxlength="500" placeholder="Or type a short answer">
       <button type="submit" class="kebab-trigger" style="border: 1px solid var(--accent-primary);">Send</button>
     </form>
-    <div class="meal-totals" data-telemetry-id="meal-effective-macros">Take a photo of the plate to start.</div>
+    <div class="meal-totals" data-telemetry-id="meal-effective-macros">Take a photo of the plate or tap a usual meal to start.</div>
     <ul id="meal-item-list" class="meal-item-list"></ul>
+    <div id="meal-staple-row" class="meal-staple-row" hidden>
+      <select id="meal-staple-select" aria-label="Add a usual food or staple"></select>
+      <button type="button" id="meal-staple-add-btn" class="kebab-trigger">+ Add item</button>
+    </div>
+    <section id="meal-glycemic" class="meal-glycemic" hidden>
+      <h4>Glycemic estimate</h4>
+      <p class="meal-glycemic-load" data-telemetry-id="meal-glycemic-load"></p>
+      <p class="meal-glycemic-duration" data-telemetry-id="meal-glycemic-duration"></p>
+      <p class="meal-glycemic-order-label">Eat in this order to moderate the sugar spike:</p>
+      <ol id="meal-ingest-order" class="meal-ingest-order"></ol>
+      <p id="meal-glycemic-summary" class="meal-glycemic-summary"></p>
+      <p class="pat-help">These figures are estimates from the plate photo, not a lab measurement.</p>
+    </section>
     <button type="button" id="meal-save-btn" class="kebab-trigger" style="border: 1px solid var(--accent-primary);" hidden>Save meal</button>
     <p id="meal-status" class="pat-status" hidden></p>
   </dialog>
@@ -348,9 +384,9 @@
   {% block overlays %}{% endblock %}
 
   <script type="module">
-    import { TriDotActivityController } from "/static/js/activity_indicator.js";
-    import { OfflineWriteQueue } from "/static/js/offline_queue.js";
-    import { TelemetryEventBus } from "/static/js/bus.js";
+    import { TriDotActivityController } from "/static/js/activity_indicator.js?v={{ app_version | default('0.5.0') }}";
+    import { OfflineWriteQueue } from "/static/js/offline_queue.js?v={{ app_version | default('0.5.0') }}";
+    import { TelemetryEventBus, detectPresenceDevice } from "/static/js/bus.js?v={{ app_version | default('0.5.0') }}";
     import { HolographicTwinController } from "/static/js/three_twin.js?v={{ app_version | default('0.5.0') }}";
     import { GlucoseChart } from "/static/js/glucose_chart.js?v={{ app_version | default('0.5.0') }}";
     import { VitalRangeCharts } from "/static/js/range_chart.js?v={{ app_version | default('0.5.0') }}";
@@ -371,8 +407,10 @@
     const chartExplore = new ChartExplore(activity);
     const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const viewProfileId = document.body.dataset.viewProfileId || "";
-    const wsQuery = viewProfileId ? `?profile_id=${encodeURIComponent(viewProfileId)}` : "";
-    const bus = new TelemetryEventBus(`${wsProtocol}//${window.location.host}/ws/telemetry${wsQuery}`, activity, twin, offlineQueue, glucoseChart, vitalCharts, chartExplore);
+    const wsParams = new URLSearchParams();
+    if (viewProfileId) wsParams.set("profile_id", viewProfileId);
+    wsParams.set("device", detectPresenceDevice());
+    const bus = new TelemetryEventBus(`${wsProtocol}//${window.location.host}/ws/telemetry?${wsParams.toString()}`, activity, twin, offlineQueue, glucoseChart, vitalCharts, chartExplore);
     const accountMenu = new AccountMenu();
     accountMenu.bind();
     const mealLogger = new MealLogger(activity);
@@ -440,6 +478,9 @@
         e.preventDefault();
         const formData = Object.fromEntries(new FormData(accountForm).entries());
         if (formData.height_cm) formData.height_cm = Number(formData.height_cm);
+        if (formData.meal_memory_days !== undefined && formData.meal_memory_days !== "") {
+          formData.meal_memory_days = Number(formData.meal_memory_days);
+        }
         if (twin && (formData.biological_sex || formData.height_cm)) {
           twin.onTelemetryPacket({
             domain: "profile",

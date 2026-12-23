@@ -19,16 +19,64 @@ type PacketEventType = Literal[
     "tunable_updated",
     "app_version_changed",
 ]
+type PresenceDeviceKind = Literal["desktop", "handheld"]
+
+_HANDHELD_UA_MARKERS = (
+    "iphone",
+    "ipod",
+    "ipad",
+    "android",
+    "mobile",
+    "tablet",
+    "webos",
+    "blackberry",
+)
+
+
+def classify_presence_device(
+    device: str | None,
+    user_agent: str | None,
+) -> PresenceDeviceKind:
+    """Maps a client hint or User-Agent onto the desktop vs phone/tablet buckets."""
+    hinted = (device or "").strip().lower()
+    if hinted == "handheld":
+        return "handheld"
+    if hinted == "desktop":
+        return "desktop"
+    ua = (user_agent or "").lower()
+    if any(marker in ua for marker in _HANDHELD_UA_MARKERS):
+        return "handheld"
+    return "desktop"
 
 
 class PresenceMember(UTCModel):
-    """Represents a live family/user viewer in the top-right presence avatar ring."""
+    """Represents one live HUD WebSocket session for a family/user viewer."""
 
     user_id: UUID
     display_name: str
     avatar_url: str | None = None
     viewing_profile_id: UUID
     role: Literal["owner", "viewer"]
+    device_kind: PresenceDeviceKind = "desktop"
+    connected_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class PresenceDeviceCounts(UTCModel):
+    """Counts concurrent desktop and phone/tablet sessions for one viewer."""
+
+    desktop: int = 0
+    handheld: int = 0
+
+
+class PresenceRosterEntry(UTCModel):
+    """One unique viewer in the top-right presence ring, with device totals."""
+
+    user_id: UUID
+    display_name: str
+    avatar_url: str | None = None
+    viewing_profile_id: UUID
+    role: Literal["owner", "viewer"]
+    devices: PresenceDeviceCounts = Field(default_factory=PresenceDeviceCounts)
     connected_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -68,13 +116,28 @@ class ConnectionHub:
                 bucket.remove(websocket)
             await self.broadcast_presence(profile_id)
 
-    def active_presence(self, viewing_profile_id: UUID) -> list[PresenceMember]:
-        """Returns deduplicated active viewers for a given profile."""
-        seen: dict[UUID, PresenceMember] = {}
+    def active_presence(self, viewing_profile_id: UUID) -> list[PresenceRosterEntry]:
+        """Returns one roster entry per viewer, with desktop and handheld session counts."""
+        grouped: dict[UUID, PresenceRosterEntry] = {}
         for member in self._presence.values():
-            if member.viewing_profile_id == viewing_profile_id:
-                seen[member.user_id] = member
-        return list(seen.values())
+            if member.viewing_profile_id != viewing_profile_id:
+                continue
+            entry = grouped.get(member.user_id)
+            if entry is None:
+                entry = PresenceRosterEntry(
+                    user_id=member.user_id,
+                    display_name=member.display_name,
+                    avatar_url=member.avatar_url,
+                    viewing_profile_id=member.viewing_profile_id,
+                    role=member.role,
+                    connected_at=member.connected_at,
+                )
+                grouped[member.user_id] = entry
+            if member.device_kind == "handheld":
+                entry.devices.handheld += 1
+            else:
+                entry.devices.desktop += 1
+        return list(grouped.values())
 
     async def broadcast_presence(self, viewing_profile_id: UUID) -> None:
         roster = [m.model_dump(mode="json") for m in self.active_presence(viewing_profile_id)]

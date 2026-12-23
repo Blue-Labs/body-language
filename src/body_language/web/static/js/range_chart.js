@@ -282,12 +282,35 @@ export class RangeChart {
         `<text x="${left + plotW / 2}" y="${labelY}" text-anchor="middle" fill="var(--text-muted)" font-size="13" font-family="system-ui, sans-serif">No readings in this window</text>`
       );
     }
+    const intervalFmt = dots.some((dot) => dot.oxygen_interval)
+      ? new Intl.DateTimeFormat(undefined, {
+          timeZone: chart.timezone, month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+        })
+      : null;
     for (const dot of dots) {
       const marker = DOT_FILL[dot.marker] ? dot.marker : dot.in_range ? "in_range" : "out_of_range";
       const when = fmt.format(new Date(dot.recorded_at));
       const activity = dot.context && dot.context !== "rest" ? ` · ${dot.context}` : "";
       const fill = SERIES_FILL[dot.series] || DOT_FILL[marker];
       const stroke = dot.series && marker !== "in_range" ? DOT_FILL[marker] : "none";
+      const bounds = dot.oxygen_interval;
+      if (bounds && intervalFmt) {
+        const x = Math.max(left, Math.min(left + plotW, xFor(dot.recorded_at))).toFixed(1);
+        const y = yFor(dot.value).toFixed(1);
+        const x1 = Math.max(left, xFor(bounds.start)).toFixed(1);
+        const x2 = Math.min(left + plotW, xFor(bounds.end)).toFixed(1);
+        const from = intervalFmt.format(new Date(bounds.start));
+        const to = intervalFmt.format(new Date(bounds.end));
+        const intervalValue = formatTick(dot.value, decimals);
+        const low = formatTick(bounds.minimum, decimals);
+        const high = formatTick(bounds.maximum, decimals);
+        parts.push(
+          `<g><title>${escapeXml(`Samsung sleep oxygen · ${intervalValue}% interval SpO₂ · ${low}–${high}% min–max · ${from} to ${to}`)}</title>` +
+            `<path d="M${x1},${y} H${x2} M${x},${yFor(bounds.maximum).toFixed(1)} V${yFor(bounds.minimum).toFixed(1)}" fill="none" stroke="${fill}" stroke-opacity="0.62"/>` +
+            `<circle cx="${x}" cy="${y}" r="2.0" fill="${fill}"/></g>`
+        );
+        continue;
+      }
       parts.push(
         `<circle cx="${xFor(dot.recorded_at).toFixed(1)}" cy="${yFor(dot.value).toFixed(1)}" r="2.0" fill="${fill}" stroke="${stroke}" stroke-width="1.5"><title>${escapeXml(
           `${formatTick(dot.value, decimals)} ${chart.unit} · ${DOT_LABEL[marker]}${activity} · ${when}`

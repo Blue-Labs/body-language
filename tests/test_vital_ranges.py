@@ -1,6 +1,7 @@
 """Heart-rate, SpO2, and body-fat range charts."""
 
 from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
@@ -231,6 +232,55 @@ def test_ingested_vitals_and_scale_land_on_the_range_charts() -> None:
         assert any(
             abs(dot["value"] - round(body_fat, 1)) < 0.05 for dot in after["body_fat"]["dots"]
         )
+
+
+def test_samsung_sleep_oxygen_keeps_intervals_and_spot_readings_on_the_chart() -> None:
+    app = create_app()
+    base = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(hours=2)
+    rows = []
+    for minute in (1, 3):
+        middle = base + timedelta(minutes=minute)
+        rows.append({
+            "metric_type": "spo2",
+            "value": 93,
+            "unit": "%",
+            "recorded_at": middle.isoformat(),
+            "source": "samsung_sleep_oxygen",
+            "oxygen_interval": {
+                "start": (middle - timedelta(seconds=45)).isoformat(),
+                "end": (middle + timedelta(seconds=45)).isoformat(),
+                "minimum": 86,
+                "maximum": 98,
+            },
+        })
+    spot = {
+        "metric_type": "spo2",
+        "value": 97,
+        "unit": "%",
+        "recorded_at": (base + timedelta(hours=1)).isoformat(),
+    }
+    with TestClient(app) as client:
+        _skip_live_database(client)
+        assert client.post("/api/v1/ingest/s26-batch", json=[spot]).status_code == 200
+        url = "/api/v1/ingest/s26-batch?history=true"
+        for _ in range(2):
+            assert client.post(url, json=rows).json() == {"ingested_count": 2, "history": True}
+        dots = client.get("/api/v1/vitals/charts").json()["spo2"]["dots"]
+        assert len(dots) == 3
+        for dot, row in zip(dots, rows, strict=False):
+            bounds = dot["oxygen_interval"]
+            assert datetime.fromisoformat(bounds["start"]) == datetime.fromisoformat(
+                row["oxygen_interval"]["start"]
+            )
+            assert datetime.fromisoformat(bounds["end"]) == datetime.fromisoformat(
+                row["oxygen_interval"]["end"]
+            )
+            assert (dot["value"], bounds["minimum"], bounds["maximum"]) == (93, 86, 98)
+        assert dots[-1]["oxygen_interval"] is None
+        assert app.state.repository.snapshot.watch_spo2_display == "97%"
+        assert client.post(url, json=[rows[0] | {"value": 99}]).status_code == 422
+        assert client.post(url, json=[rows[0] | {"metric_type": "steps"}]).status_code == 422
+        assert client.post("/api/v1/ingest/s26-batch", json=rows).status_code == 422
 
 
 def test_history_backfill_keeps_the_live_card_and_the_older_samples() -> None:
@@ -533,3 +583,45 @@ def test_hud_keeps_the_higher_daily_step_total_after_a_lower_sample() -> None:
         balloons = charts["heart_rate"]["step_day_balloons"]
         assert balloons
         assert balloons[-1]["steps"] == 2328
+
+
+def test_hud_and_chart_take_the_higher_valid_daily_total_without_retaining_a_bad_peak() -> None:
+    app = create_app()
+    now = datetime.now(ZoneInfo(ZONE))
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
+    interval = (now.astimezone(UTC) - start) / 10
+
+    with TestClient(app) as client:
+        def ingest(index: int, value: int, source: str) -> None:
+            response = client.post(
+                "/api/v1/ingest/s26-batch",
+                json=[{
+                    "metric_type": "steps",
+                    "value": value,
+                    "unit": "steps",
+                    "recorded_at": (start + index * interval).isoformat(),
+                    "source": source,
+                }],
+            )
+            assert response.status_code == 200
+
+        def assert_steps(total: int) -> None:
+            html = client.get("/").text
+            assert f'data-telemetry-id="watch-steps-current">{total:,}<' in html
+            charts = client.get("/api/v1/vitals/charts").json()
+            assert charts["heart_rate"]["step_day_balloons"][-1]["steps"] == total
+
+        ingest(1, 6963, "health_connect")  # Old app incorrectly mixed overlapping streams.
+        ingest(2, 3057, "wear_os_daily")
+        assert_steps(3057)
+        ingest(3, 4374, "samsung_health_daily")
+        ingest(4, 6963, "health_connect_daily")  # Samsung's own total replaces the mixed fallback.
+        assert_steps(4374)
+        ingest(6, 4800, "wear_os_daily")  # Walked without the phone.
+        ingest(5, 4600, "wear_os_daily")  # An older watch message arrived late.
+        ingest(7, 4550, "samsung_health_daily")  # A newer but still lagging phone sync.
+        assert_steps(4800)
+        ingest(8, 4900, "samsung_health_daily")
+        assert_steps(4900)
+        ingest(9, 4750, "samsung_health_daily")  # Phone corrected its own count; watch still leads.
+        assert_steps(4800)

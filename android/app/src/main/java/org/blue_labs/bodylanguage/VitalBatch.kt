@@ -4,6 +4,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
 
+internal data class OxygenInterval(
+    val start: Instant,
+    val end: Instant,
+    val minimum: Double,
+    val maximum: Double,
+)
+
 internal data class VitalPoint(
     val metricType: String,
     val value: Double,
@@ -12,6 +19,7 @@ internal data class VitalPoint(
     val source: String? = null,
     val trendArrow: String? = null,
     val rateOfChange: Double? = null,
+    val oxygenInterval: OxygenInterval? = null,
 )
 
 internal fun encodeVitalBatch(points: List<VitalPoint>, source: String): String {
@@ -28,6 +36,16 @@ internal fun encodeVitalBatch(points: List<VitalPoint>, source: String): String 
         }
         if (point.rateOfChange != null) {
             row.put("rate_of_change", point.rateOfChange)
+        }
+        point.oxygenInterval?.let { interval ->
+            row.put(
+                "oxygen_interval",
+                JSONObject()
+                    .put("start", interval.start.toString())
+                    .put("end", interval.end.toString())
+                    .put("minimum", interval.minimum)
+                    .put("maximum", interval.maximum),
+            )
         }
         array.put(row)
     }

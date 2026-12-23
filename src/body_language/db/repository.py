@@ -4,12 +4,14 @@ when running unit tests without a live PostgreSQL instance, plus timestamp/sourc
 
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import delete, select, text, update
+from pydantic import Field, PrivateAttr
+from sqlalchemy import and_, case, delete, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import defer
 
 from body_language.auth.pat import (
     generate_personal_access_token,
@@ -24,6 +26,8 @@ from body_language.core.device_settings import (
     normalize_dexcom_region,
     normalize_mac,
 )
+from body_language.core.oxygen import SAMSUNG_OXYGEN_SOURCE, OxygenInterval, SamsungOxygenRecord
+from body_language.core.steps import STEP_SOURCE_PRIORITY, StepReading, best_step_reading
 from body_language.core.tunables import TunableEntry, TunablesRegistry
 from body_language.core.websocket_bus import TelemetryPacket
 from body_language.db.models import (
@@ -31,6 +35,7 @@ from body_language.db.models import (
     PersonalAccessTokenModel,
     ProfileDeviceSettingsModel,
     ProfileShareModel,
+    SamsungOxygenRevisionModel,
     TelemetryContextModel,
     TelemetryGlucoseModel,
     TelemetryScaleModel,
@@ -51,8 +56,32 @@ _GLUCOSE_MEMORY_RETENTION = timedelta(days=4)
 _VITAL_MEMORY_RETENTION = timedelta(days=4)
 _BODY_FAT_MEMORY_RETENTION = timedelta(days=400)
 _GLYCEMIC_STATUSES = {"normal", "prediabetes", "diabetic"}
+_NUTRITION_STANDARDS = {"auto", "USDA", "CFIA"}
 DEFAULT_SHARE_SCOPES = ["glucose", "vitals", "scale", "context"]
 VIEW_PROFILE_COOKIE = "bluelabs_view_profile"
+
+
+def _step_source_priority(source_column: Any) -> Any:
+    return case(STEP_SOURCE_PRIORITY, value=source_column, else_=0)
+
+
+class StoredMeal(UTCModel):
+    """Saved meal log used by the glucose chart and photo endpoint."""
+
+    meal_id: UUID
+    user_id: UUID
+    recorded_at: datetime
+    classification: str
+    consumed_ratio: float
+    base_calories: int
+    base_carbs_g: float
+    base_protein_g: float
+    base_fat_g: float
+    items_breakdown: list[dict[str, Any]]
+    notes: str | None = None
+    glycemic_guidance: dict[str, Any] = Field(default_factory=dict)
+    has_image: bool = False
+    image_mime: str | None = None
 
 
 class AuthenticatedUser(UTCModel):
@@ -122,6 +151,8 @@ class DashboardSnapshot(UTCModel):
     watch_spo2_recorded_at: datetime | None = None
     watch_steps_display: str = "4,820"
     watch_steps_recorded_at: datetime | None = None
+    watch_steps_source: str = ""
+    _step_readings: dict[str, StepReading] = PrivateAttr(default_factory=dict)
     watch_bp_display: str = "—"
     watch_bp_recorded_at: datetime | None = None
     bp_systolic: int | None = None
@@ -138,6 +169,8 @@ class DashboardSnapshot(UTCModel):
     height_cm: float = 180.0
     birth_date: date = date(1980, 1, 1)
     glycemic_status: str = "normal"
+    meal_memory_days: int = 14
+    nutrition_standard: str = "auto"
     scale_weight_kg: float = 82.46
     scale_bf_pct: float = 18.4
     scale_visceral_fat: float = 8.5
@@ -202,8 +235,7 @@ class DashboardSnapshot(UTCModel):
         except Exception:
             zone = ZoneInfo("America/New_York")
         moment = (now or datetime.now(UTC)).astimezone(zone)
-        start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
-        if recorded.astimezone(zone) < start:
+        if recorded.astimezone(zone).date() != moment.date():
             return "0"
         return self.watch_steps_display
 
@@ -213,29 +245,31 @@ class DashboardSnapshot(UTCModel):
         recorded_at: datetime,
         timezone_name: str = "America/New_York",
         now: datetime | None = None,
+        *,
+        source: str = "",
     ) -> None:
-        """Keeps today's highest step total when a later sample from another device is lower."""
+        """Projects today's preferred cumulative step total."""
         recorded = ensure_utc(recorded_at)
         try:
             zone = ZoneInfo(timezone_name)
         except Exception:
             zone = ZoneInfo("America/New_York")
         moment = (now or datetime.now(UTC)).astimezone(zone)
-        start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
-        if recorded.astimezone(zone) < start:
+        if recorded.astimezone(zone).date() != moment.date():
             return
-        incoming = int(round(value))
-        current_recorded = self.watch_steps_recorded_at
-        current = 0
-        if current_recorded is not None and current_recorded.astimezone(zone) >= start:
-            try:
-                current = int(self.watch_steps_display.replace(",", ""))
-            except ValueError:
-                current = 0
-            if incoming < current:
-                return
-        self.watch_steps_display = f"{incoming:,}"
-        self.watch_steps_recorded_at = recorded
+        if (
+            self.watch_steps_recorded_at is not None
+            and self.watch_steps_recorded_at.astimezone(zone).date() != moment.date()
+        ):
+            self._step_readings.clear()
+        incoming = StepReading(recorded, value, source)
+        current = self._step_readings.get(incoming.channel)
+        if current is None or incoming.channel_order >= current.channel_order:
+            self._step_readings[incoming.channel] = incoming
+        best = best_step_reading(self._step_readings)
+        self.watch_steps_display = f"{int(round(best.value)):,}"
+        self.watch_steps_recorded_at = best.recorded_at
+        self.watch_steps_source = best.source
 
     def _bp_packet(self) -> TelemetryPacket:
         packet = TelemetryPacket(
@@ -375,13 +409,16 @@ class TelemetryRepository:
         self._memory_scale: dict[UUID, dict[str, Any]] = {}
         self._memory_biometrics: dict[UUID, dict[str, Any]] = {}
         self._glucose_points: dict[datetime, int] = {}
-        self._meal_ratios: dict[datetime, float] = {}
-        self._vital_points: dict[tuple[str, datetime], float] = {}
+        self._meal_ratios: dict[tuple[UUID, datetime], float] = {}
+        self._memory_meals: dict[UUID, StoredMeal] = {}
+        self._memory_meal_images: dict[UUID, tuple[bytes, str]] = {}
+        self._vital_points: dict[tuple[UUID, str, datetime], tuple[float, str, OxygenInterval | None]] = {}
         self._body_fat_points: dict[datetime, float] = {}
         self._context_points: dict[datetime, str] = {}
         self._projected_at: dict[str, datetime] = {}
         self._memory_profile_glucose: dict[UUID, tuple[datetime, int, str, float]] = {}
-        self._memory_profile_vitals: dict[tuple[UUID, str], tuple[datetime, float]] = {}
+        self._memory_profile_vitals: dict[tuple[UUID, str], tuple[datetime, float, str]] = {}
+        self._memory_samsung_oxygen: dict[tuple[UUID, str], SamsungOxygenRecord] = {}
 
     def _remember_glucose(self, recorded_at: datetime, value_mg_dl: int) -> None:
         self._glucose_points[recorded_at] = int(value_mg_dl)
@@ -389,11 +426,33 @@ class TelemetryRepository:
         for moment in [item for item in self._glucose_points if item < cutoff]:
             del self._glucose_points[moment]
 
-    def _remember_vital(self, metric_type: str, recorded_at: datetime, value: float) -> None:
-        self._vital_points[(metric_type, recorded_at)] = float(value)
-        newest = max(key[1] for key in self._vital_points)
+    def _remember_vital(
+        self,
+        metric_type: str,
+        recorded_at: datetime,
+        value: float,
+        *,
+        source: str = "",
+        user_id: UUID = DEFAULT_PROFILE_ID,
+        oxygen_interval: OxygenInterval | None = None,
+    ) -> None:
+        key = (user_id, metric_type, recorded_at)
+        current = self._vital_points.get(key)
+        if metric_type == "steps" and current is not None and (
+            STEP_SOURCE_PRIORITY.get(source, 0) < STEP_SOURCE_PRIORITY.get(current[1], 0)
+        ):
+            return
+        if metric_type == "spo2" and oxygen_interval is None:
+            if current is not None and current[2] is not None:
+                return
+            samsung = self._memory_samsung_points(user_id, recorded_at - timedelta(days=1))
+            existing_samsung = samsung.get(recorded_at)
+            if existing_samsung is not None and existing_samsung[2] is not None:
+                return
+        self._vital_points[key] = (float(value), source, oxygen_interval)
+        newest = max(key[2] for key in self._vital_points)
         cutoff = newest - _VITAL_MEMORY_RETENTION
-        stale = [key for key in self._vital_points if key[1] < cutoff]
+        stale = [key for key in self._vital_points if key[2] < cutoff]
         for key in stale:
             del self._vital_points[key]
 
@@ -409,11 +468,14 @@ class TelemetryRepository:
         for moment in [item for item in self._body_fat_points if item < cutoff]:
             del self._body_fat_points[moment]
 
-    def _remember_meal(self, recorded_at: datetime, consumed_ratio: float) -> None:
-        self._meal_ratios[recorded_at] = float(consumed_ratio)
-        cutoff = max(self._meal_ratios) - _GLUCOSE_MEMORY_RETENTION
-        for moment in [item for item in self._meal_ratios if item < cutoff]:
-            del self._meal_ratios[moment]
+    def _remember_meal(
+        self, user_id: UUID, recorded_at: datetime, consumed_ratio: float
+    ) -> None:
+        self._meal_ratios[(user_id, recorded_at)] = float(consumed_ratio)
+        latest = max(moment for _owner, moment in self._meal_ratios)
+        cutoff = latest - _GLUCOSE_MEMORY_RETENTION
+        for key in [item for item in self._meal_ratios if item[1] < cutoff]:
+            del self._meal_ratios[key]
 
     async def verify_and_seed_default_user(
         self,
@@ -535,6 +597,10 @@ class TelemetryRepository:
                         self.snapshot.birth_date = u_row.birth_date
                     if u_row.glycemic_status in _GLYCEMIC_STATUSES:
                         self.snapshot.glycemic_status = u_row.glycemic_status
+                    if u_row.meal_memory_days is not None:
+                        self.snapshot.meal_memory_days = max(0, min(90, int(u_row.meal_memory_days)))
+                    if u_row.nutrition_standard in _NUTRITION_STANDARDS:
+                        self.snapshot.nutrition_standard = u_row.nutrition_standard
 
                 # 1. Latest Glucose
                 g_row = (
@@ -553,11 +619,7 @@ class TelemetryRepository:
                         self.snapshot.glucose_rate_of_change = float(g_row.rate_of_change)
 
                 # 2. Latest Watch Vitals (HR, SpO2, Steps)
-                for metric, attr in [
-                    ("heart_rate", "watch_hr_display"),
-                    ("spo2", "watch_spo2_display"),
-                    ("steps", "watch_steps_display"),
-                ]:
+                for metric in ("heart_rate", "spo2"):
                     v_row = (
                         await session.execute(
                             select(TelemetryVitalModel)
@@ -575,38 +637,11 @@ class TelemetryRepository:
                             self.snapshot.watch_hr_bpm = round(float(v_row.value), 1)
                         elif metric == "spo2":
                             self.snapshot.watch_spo2_display = f"{round(v_row.value)}%"
-                        elif metric == "steps":
-                            timezone_name = "America/New_York"
-                            settings = self._memory_device_settings.get(DEFAULT_PROFILE_ID)
-                            if settings is not None and settings.timezone:
-                                timezone_name = settings.timezone
-                            try:
-                                zone = ZoneInfo(timezone_name)
-                            except Exception:
-                                zone = ZoneInfo("America/New_York")
-                            day_start = (
-                                datetime.now(zone)
-                                .replace(hour=0, minute=0, second=0, microsecond=0)
-                                .astimezone(UTC)
-                            )
-                            peak = (
-                                await session.execute(
-                                    select(TelemetryVitalModel)
-                                    .where(
-                                        TelemetryVitalModel.user_id == DEFAULT_PROFILE_ID,
-                                        TelemetryVitalModel.metric_type == "steps",
-                                        TelemetryVitalModel.time >= day_start,
-                                    )
-                                    .order_by(
-                                        TelemetryVitalModel.value.desc(),
-                                        TelemetryVitalModel.time.desc(),
-                                    )
-                                    .limit(1)
-                                )
-                            ).scalar_one_or_none()
-                            chosen = peak or v_row
-                            self.snapshot.watch_steps_display = f"{int(round(chosen.value)):,}"
-                            self.snapshot.watch_steps_recorded_at = chosen.time
+                settings = self._memory_device_settings.get(DEFAULT_PROFILE_ID)
+                await self._load_hud_steps(
+                    session, self.snapshot, DEFAULT_PROFILE_ID,
+                    settings.timezone if settings and settings.timezone else "America/New_York",
+                )
 
                 bp_rows: dict[str, TelemetryVitalModel] = {}
                 for metric in ("blood_pressure_systolic", "blood_pressure_diastolic"):
@@ -673,6 +708,8 @@ class TelemetryRepository:
         height_cm: float | None = None,
         birth_date: date | None = None,
         glycemic_status: str | None = None,
+        meal_memory_days: int | None = None,
+        nutrition_standard: str | None = None,
     ) -> None:
         remembered = self._memory_biometrics.setdefault(user_id, {})
         if biological_sex in {"male", "female"}:
@@ -683,6 +720,10 @@ class TelemetryRepository:
             remembered["birth_date"] = birth_date
         if glycemic_status in _GLYCEMIC_STATUSES:
             remembered["glycemic_status"] = glycemic_status
+        if meal_memory_days is not None:
+            remembered["meal_memory_days"] = max(0, min(90, int(meal_memory_days)))
+        if nutrition_standard in _NUTRITION_STANDARDS:
+            remembered["nutrition_standard"] = nutrition_standard
 
         if user_id == DEFAULT_PROFILE_ID:
             if biological_sex in {"male", "female"}:
@@ -693,6 +734,10 @@ class TelemetryRepository:
                 self.snapshot.birth_date = birth_date
             if glycemic_status in _GLYCEMIC_STATUSES:
                 self.snapshot.glycemic_status = glycemic_status
+            if meal_memory_days is not None:
+                self.snapshot.meal_memory_days = max(0, min(90, int(meal_memory_days)))
+            if nutrition_standard in _NUTRITION_STANDARDS:
+                self.snapshot.nutrition_standard = nutrition_standard
 
         if not self.db_available or self._session_factory is None:
             return
@@ -705,6 +750,10 @@ class TelemetryRepository:
             values["birth_date"] = birth_date
         if glycemic_status in _GLYCEMIC_STATUSES:
             values["glycemic_status"] = glycemic_status
+        if meal_memory_days is not None:
+            values["meal_memory_days"] = max(0, min(90, int(meal_memory_days)))
+        if nutrition_standard in _NUTRITION_STANDARDS:
+            values["nutrition_standard"] = nutrition_standard
         if not values:
             return
         try:
@@ -1094,6 +1143,10 @@ class TelemetryRepository:
                         snap.birth_date = u_row.birth_date
                     if u_row.glycemic_status in _GLYCEMIC_STATUSES:
                         snap.glycemic_status = u_row.glycemic_status
+                    if u_row.meal_memory_days is not None:
+                        snap.meal_memory_days = max(0, min(90, int(u_row.meal_memory_days)))
+                    if u_row.nutrition_standard in _NUTRITION_STANDARDS:
+                        snap.nutrition_standard = u_row.nutrition_standard
                 self._apply_memory_biometrics(snap, profile_id)
                 g_row = (
                     await session.execute(
@@ -1121,33 +1174,7 @@ class TelemetryRepository:
                     self._apply_scale_row(snap, s_row)
                 settings = await self.load_device_settings(profile_id)
                 timezone_name = settings.timezone or "America/New_York"
-                try:
-                    zone = ZoneInfo(timezone_name)
-                except Exception:
-                    zone = ZoneInfo("America/New_York")
-                day_start = (
-                    datetime.now(zone)
-                    .replace(hour=0, minute=0, second=0, microsecond=0)
-                    .astimezone(UTC)
-                )
-                peak_steps = (
-                    await session.execute(
-                        select(TelemetryVitalModel)
-                        .where(
-                            TelemetryVitalModel.user_id == profile_id,
-                            TelemetryVitalModel.metric_type == "steps",
-                            TelemetryVitalModel.time >= day_start,
-                        )
-                        .order_by(
-                            TelemetryVitalModel.value.desc(),
-                            TelemetryVitalModel.time.desc(),
-                        )
-                        .limit(1)
-                    )
-                ).scalar_one_or_none()
-                if peak_steps:
-                    snap.watch_steps_display = f"{int(round(peak_steps.value)):,}"
-                    snap.watch_steps_recorded_at = peak_steps.time
+                await self._load_hud_steps(session, snap, profile_id, timezone_name)
                 for metric, attr in [
                     ("heart_rate", "watch_hr_display"),
                     ("spo2", "watch_spo2_display"),
@@ -1216,6 +1243,36 @@ class TelemetryRepository:
         await self._apply_memory_telemetry(snap, profile_id)
         return snap
 
+    async def _load_hud_steps(
+        self, session: AsyncSession, snap: DashboardSnapshot, profile_id: UUID, timezone_name: str
+    ) -> None:
+        try:
+            zone = ZoneInfo(timezone_name)
+        except Exception:
+            zone = ZoneInfo("America/New_York")
+        now = datetime.now(UTC)
+        start = now.astimezone(zone).replace(hour=0, minute=0, second=0, microsecond=0)
+        priority = _step_source_priority(TelemetryVitalModel.source)
+        rows = (
+            await session.execute(
+                select(TelemetryVitalModel)
+                .where(
+                    TelemetryVitalModel.user_id == profile_id,
+                    TelemetryVitalModel.metric_type == "steps",
+                    TelemetryVitalModel.time >= start.astimezone(UTC),
+                    TelemetryVitalModel.time < (start + timedelta(days=1)).astimezone(UTC),
+                )
+                .distinct(priority)
+                .order_by(
+                    priority,
+                    case((priority == 0, TelemetryVitalModel.value), else_=0).desc(),
+                    TelemetryVitalModel.time.desc(),
+                )
+            )
+        ).scalars()
+        for row in rows:
+            snap.note_daily_steps(row.value, row.time, timezone_name, now, source=row.source)
+
     async def _apply_memory_telemetry(self, snap: DashboardSnapshot, profile_id: UUID) -> None:
         """Fills a non-owner snapshot from this process's latest in-memory readings."""
         glucose = self._memory_profile_glucose.get(profile_id)
@@ -1240,11 +1297,12 @@ class TelemetryRepository:
         ):
             snap.watch_spo2_display = f"{round(spo2[1])}%"
             snap.watch_spo2_recorded_at = spo2[0]
-        steps = self._memory_profile_vitals.get((profile_id, "steps"))
-        if steps is not None:
-            settings = await self.load_device_settings(profile_id)
-            timezone_name = settings.timezone or "America/New_York"
-            snap.note_daily_steps(steps[1], steps[0], timezone_name)
+        settings = await self.load_device_settings(profile_id)
+        timezone_name = settings.timezone or "America/New_York"
+        for channel in ("steps", *STEP_SOURCE_PRIORITY):
+            steps = self._memory_profile_vitals.get((profile_id, channel))
+            if steps is not None:
+                snap.note_daily_steps(steps[1], steps[0], timezone_name, source=steps[2])
         systolic = self._memory_profile_vitals.get((profile_id, "blood_pressure_systolic"))
         diastolic = self._memory_profile_vitals.get((profile_id, "blood_pressure_diastolic"))
         if (
@@ -1285,8 +1343,10 @@ class TelemetryRepository:
         recorded_at: datetime,
         value: float,
         timezone_name: str = "America/New_York",
+        source: str = "",
     ) -> None:
-        key = (user_id, metric_type)
+        incoming = StepReading(recorded_at, value, source)
+        key = (user_id, (incoming.channel or metric_type) if metric_type == "steps" else metric_type)
         current = self._memory_profile_vitals.get(key)
         if metric_type == "steps" and current is not None:
             try:
@@ -1297,13 +1357,11 @@ class TelemetryRepository:
             new_day = recorded_at.astimezone(zone).date()
             if new_day < current_day:
                 return
-            if new_day == current_day and value < current[1]:
+            if new_day == current_day and incoming.channel_order < StepReading(*current).channel_order:
                 return
-            if recorded_at == current[0]:
-                value = max(value, current[1])
         elif current is not None and recorded_at < current[0]:
             return
-        self._memory_profile_vitals[key] = (recorded_at, float(value))
+        self._memory_profile_vitals[key] = (recorded_at, float(value), source)
 
     def _pat_from_row(self, row: PersonalAccessTokenModel) -> PersonalAccessTokenRecord:
         return PersonalAccessTokenRecord(
@@ -1680,7 +1738,61 @@ class TelemetryRepository:
         recorded = ensure_utc(recorded_at)
         settings = await self.load_device_settings(user_id)
         timezone_name = settings.timezone or "America/New_York"
-        self._remember_profile_vital(user_id, metric_type, recorded, float(value), timezone_name)
+        wrote_db = False
+        if (
+            metric_type == "spo2"
+            and self.db_available
+            and self._session_factory is not None
+        ):
+            try:
+                async with self._session_factory() as session:
+                    stmt = (
+                        pg_insert(TelemetryVitalModel)
+                        .values(
+                            time=recorded,
+                            user_id=user_id,
+                            metric_type=metric_type,
+                            value=value,
+                            unit=unit,
+                            source=source,
+                        )
+                        .on_conflict_do_update(
+                            index_elements=["time", "user_id", "metric_type"],
+                            set_={
+                                "value": value,
+                                "unit": unit,
+                                "source": source,
+                                "oxygen_interval": None,
+                                "samsung_oxygen_uid": None,
+                            },
+                            where=and_(
+                                TelemetryVitalModel.samsung_oxygen_uid.is_(None),
+                                TelemetryVitalModel.oxygen_interval.is_(None),
+                            ),
+                        )
+                    )
+                    await session.execute(stmt)
+                    stored = (
+                        await session.execute(
+                            select(
+                                TelemetryVitalModel.samsung_oxygen_uid,
+                                TelemetryVitalModel.oxygen_interval,
+                            ).where(
+                                TelemetryVitalModel.user_id == user_id,
+                                TelemetryVitalModel.metric_type == "spo2",
+                                TelemetryVitalModel.time == recorded,
+                            )
+                        )
+                    ).one_or_none()
+                    await session.commit()
+                    wrote_db = True
+                    if stored is not None and (stored[0] is not None or stored[1] is not None):
+                        return
+            except Exception:
+                wrote_db = False
+        self._remember_profile_vital(user_id, metric_type, recorded, float(value), timezone_name, source)
+        if metric_type in {"steps", "spo2"}:
+            self._remember_vital(metric_type, recorded, value, source=source, user_id=user_id)
         if user_id == DEFAULT_PROFILE_ID:
             if metric_type == "heart_rate":
                 self.snapshot.watch_hr_display = f"{round(value)} bpm"
@@ -1688,19 +1800,13 @@ class TelemetryRepository:
                 self._remember_vital("heart_rate", recorded, float(value))
             elif metric_type == "spo2":
                 self.snapshot.watch_spo2_display = f"{round(value)}%"
-                self._remember_vital("spo2", recorded, float(value))
             elif metric_type == "steps":
-                timezone_name = "America/New_York"
-                settings = await self.load_device_settings(user_id)
-                if settings.timezone:
-                    timezone_name = settings.timezone
-                self.snapshot.note_daily_steps(value, recorded, timezone_name)
-                self._remember_vital("steps", recorded, float(value))
+                self.snapshot.note_daily_steps(value, recorded, timezone_name, source=source)
             elif metric_type in {"blood_pressure_systolic", "blood_pressure_diastolic"}:
                 self._note_blood_pressure(metric_type, value, recorded)
             self._projected_at[metric_type] = recorded
 
-        if not self.db_available or self._session_factory is None:
+        if wrote_db or not self.db_available or self._session_factory is None:
             return
         try:
             async with self._session_factory() as session:
@@ -1716,7 +1822,24 @@ class TelemetryRepository:
                     )
                     .on_conflict_do_update(
                         index_elements=["time", "user_id", "metric_type"],
-                        set_={"value": value, "unit": unit, "source": source},
+                        set_={
+                            "value": value,
+                            "unit": unit,
+                            "source": source,
+                            "oxygen_interval": None,
+                            "samsung_oxygen_uid": None,
+                        },
+                        where=(
+                            (
+                                _step_source_priority(TelemetryVitalModel.source)
+                                <= STEP_SOURCE_PRIORITY.get(source, 0)
+                            )
+                            if metric_type == "steps"
+                            else and_(
+                                TelemetryVitalModel.samsung_oxygen_uid.is_(None),
+                                TelemetryVitalModel.oxygen_interval.is_(None),
+                            )
+                        ),
                     )
                 )
                 await session.execute(stmt)
@@ -1730,6 +1853,7 @@ class TelemetryRepository:
         *,
         glucose: list[tuple[datetime, int, str, float, str]],
         vitals: list[tuple[datetime, str, float, str, str]],
+        oxygen_intervals: dict[datetime, OxygenInterval] | None = None,
     ) -> int:
         """Stores an imported history batch. The live card keeps the newest reading it already has."""
         glucose_cutoff = datetime.now(UTC) - _GLUCOSE_MEMORY_RETENTION
@@ -1748,13 +1872,24 @@ class TelemetryRepository:
         vital_rows: dict[tuple[datetime, str], dict[str, Any]] = {}
         for recorded_at, metric_type, value, unit, source in vitals:
             recorded = ensure_utc(recorded_at)
-            vital_rows[(recorded, metric_type)] = {
+            interval = (oxygen_intervals or {}).get(recorded) if metric_type == "spo2" else None
+            key = (recorded, metric_type)
+            existing = vital_rows.get(key)
+            if (
+                existing is not None
+                and metric_type == "steps"
+                and STEP_SOURCE_PRIORITY.get(source, 0)
+                < STEP_SOURCE_PRIORITY.get(str(existing["source"]), 0)
+            ):
+                continue
+            vital_rows[key] = {
                 "time": recorded,
                 "user_id": user_id,
                 "metric_type": metric_type,
                 "value": float(value),
                 "unit": unit[:16],
                 "source": source[:32],
+                "oxygen_interval": interval.model_dump(mode="json") if interval is not None else None,
             }
         for row in sorted(glucose_rows.values(), key=lambda item: item["time"]):
             self._remember_profile_glucose(
@@ -1767,13 +1902,30 @@ class TelemetryRepository:
         settings = await self.load_device_settings(user_id)
         timezone_name = settings.timezone or "America/New_York"
         for row in sorted(vital_rows.values(), key=lambda item: item["time"]):
+            metric_type = str(row["metric_type"])
+            source = str(row["source"])
             self._remember_profile_vital(
                 user_id,
-                str(row["metric_type"]),
+                metric_type,
                 row["time"],
                 float(row["value"]),
                 timezone_name,
+                source,
             )
+            if metric_type == "spo2" and row["time"] >= vital_cutoff:
+                self._remember_vital(
+                    metric_type, row["time"], row["value"], source=source, user_id=user_id,
+                    oxygen_interval=(oxygen_intervals or {}).get(row["time"]),
+                )
+            if metric_type == "steps":
+                if row["time"] >= vital_cutoff:
+                    self._remember_vital(
+                        metric_type, row["time"], row["value"], source=source, user_id=user_id
+                    )
+                if user_id == DEFAULT_PROFILE_ID and source in STEP_SOURCE_PRIORITY:
+                    self.snapshot.note_daily_steps(
+                        row["value"], row["time"], timezone_name, source=source
+                    )
         if user_id == DEFAULT_PROFILE_ID:
             for row in sorted(glucose_rows.values(), key=lambda item: item["time"]):
                 recorded = row["time"]
@@ -1789,7 +1941,7 @@ class TelemetryRepository:
             for row in sorted(vital_rows.values(), key=lambda item: item["time"]):
                 recorded = row["time"]
                 metric_type = str(row["metric_type"])
-                if recorded >= vital_cutoff:
+                if recorded >= vital_cutoff and metric_type not in {"steps", "spo2"}:
                     self._remember_vital(metric_type, recorded, float(row["value"]))
                 self._project_history_vital(metric_type, float(row["value"]), recorded)
         if self.db_available and self._session_factory is not None and (glucose_rows or vital_rows):
@@ -1819,13 +1971,236 @@ class TelemetryRepository:
                                 "value": vital_stmt.excluded.value,
                                 "unit": vital_stmt.excluded.unit,
                                 "source": vital_stmt.excluded.source,
+                                "oxygen_interval": vital_stmt.excluded.oxygen_interval,
+                                "samsung_oxygen_uid": None,
                             },
+                            where=(
+                                or_(
+                                    vital_stmt.excluded.metric_type != "steps",
+                                    _step_source_priority(vital_stmt.excluded.source)
+                                    >= _step_source_priority(TelemetryVitalModel.source),
+                                )
+                                & or_(
+                                    vital_stmt.excluded.metric_type != "spo2",
+                                    and_(
+                                        TelemetryVitalModel.samsung_oxygen_uid.is_(None),
+                                        or_(
+                                            vital_stmt.excluded.oxygen_interval.is_not(None),
+                                            TelemetryVitalModel.oxygen_interval.is_(None),
+                                        ),
+                                    ),
+                                )
+                            ),
                         )
                         await session.execute(vital_stmt)
+                        dropped_spo2 = False
+                        for row in vital_rows.values():
+                            if str(row["metric_type"]) != "spo2" or row["oxygen_interval"] is not None:
+                                continue
+                            stored = (
+                                await session.execute(
+                                    select(
+                                        TelemetryVitalModel.samsung_oxygen_uid,
+                                        TelemetryVitalModel.oxygen_interval,
+                                    ).where(
+                                        TelemetryVitalModel.user_id == user_id,
+                                        TelemetryVitalModel.metric_type == "spo2",
+                                        TelemetryVitalModel.time == row["time"],
+                                    )
+                                )
+                            ).one_or_none()
+                            if stored is None or (stored[0] is None and stored[1] is None):
+                                continue
+                            key = (user_id, "spo2", row["time"])
+                            cached = self._vital_points.get(key)
+                            if cached is not None and cached[2] is None:
+                                del self._vital_points[key]
+                            dropped_spo2 = True
+                        if dropped_spo2:
+                            latest = (await session.execute(
+                                select(
+                                    TelemetryVitalModel.time,
+                                    TelemetryVitalModel.value,
+                                    TelemetryVitalModel.source,
+                                )
+                                .where(
+                                    TelemetryVitalModel.user_id == user_id,
+                                    TelemetryVitalModel.metric_type == "spo2",
+                                )
+                                .order_by(TelemetryVitalModel.time.desc())
+                                .limit(1)
+                            )).one_or_none()
+                            self._refresh_samsung_oxygen_projection(user_id, latest)
                     await session.commit()
             except Exception:
-                pass
+                if oxygen_intervals:
+                    raise
         return len(glucose_rows) + len(vital_rows)
+
+    async def reconcile_samsung_oxygen(
+        self, user_id: UUID, records: list[SamsungOxygenRecord]
+    ) -> int:
+        """Replace an entire Samsung series by UID; retries and stale updates cannot undo deletes."""
+        revisions: dict[str, SamsungOxygenRecord] = {}
+        for record in records:
+            current = revisions.get(record.uid)
+            if current is None or record.revision >= current.revision:
+                revisions[record.uid] = record
+        if not revisions:
+            return 0
+        if self._session_factory is None:
+            return self._reconcile_memory_samsung_oxygen(user_id, revisions)
+        if not self.db_available:
+            raise ConnectionError("The telemetry database is unavailable")
+        vital = TelemetryVitalModel
+        rev = SamsungOxygenRevisionModel
+        ingested = 0
+        async with self._session_factory() as session:
+            for uid, record in sorted(revisions.items()):
+                claim = pg_insert(rev).values(
+                    user_id=user_id, uid=uid, changed_at=record.changed_at, deleted=record.deleted
+                )
+                claim = claim.on_conflict_do_update(
+                    index_elements=["user_id", "uid"],
+                    set_={"changed_at": claim.excluded.changed_at, "deleted": claim.excluded.deleted},
+                    where=(
+                        (claim.excluded.changed_at > rev.changed_at)
+                        | ((claim.excluded.changed_at == rev.changed_at) & rev.deleted.is_(False))
+                    ),
+                ).returning(rev.uid)
+                if await session.scalar(claim) is None:
+                    continue
+                await session.execute(
+                    delete(vital).where(
+                        vital.user_id == user_id,
+                        vital.source == SAMSUNG_OXYGEN_SOURCE,
+                        vital.metric_type == "spo2",
+                        vital.samsung_oxygen_uid == uid,
+                    )
+                )
+                points = sorted(record.intervals, key=lambda point: point.recorded_at)
+                stored_points = 0
+                for chunk_start in range(0, len(points), 400):
+                    store = pg_insert(vital).values([
+                        {
+                            "time": point.recorded_at,
+                            "user_id": user_id,
+                            "metric_type": "spo2",
+                            "value": point.value,
+                            "unit": "%",
+                            "source": SAMSUNG_OXYGEN_SOURCE,
+                            "oxygen_interval": point.oxygen_interval.model_dump(mode="json"),
+                            "samsung_oxygen_uid": uid,
+                        }
+                        for point in points[chunk_start:chunk_start + 400]
+                    ])
+                    written = (
+                        await session.execute(
+                            store.on_conflict_do_update(
+                                index_elements=["time", "user_id", "metric_type"],
+                                set_={
+                                    "value": store.excluded.value,
+                                    "oxygen_interval": store.excluded.oxygen_interval,
+                                    "samsung_oxygen_uid": uid,
+                                    "source": SAMSUNG_OXYGEN_SOURCE,
+                                },
+                                # Keep Health Connect spots; refresh this UID or adopt a legacy Samsung row.
+                                where=(
+                                    (vital.samsung_oxygen_uid == uid)
+                                    | (
+                                        (vital.source == SAMSUNG_OXYGEN_SOURCE)
+                                        & vital.samsung_oxygen_uid.is_(None)
+                                    )
+                                ),
+                            ).returning(vital.time)
+                        )
+                    ).all()
+                    stored_points += len(written)
+                ingested += stored_points
+            latest = (await session.execute(
+                select(vital.time, vital.value, vital.source)
+                .where(vital.user_id == user_id, vital.metric_type == "spo2")
+                .order_by(vital.time.desc())
+                .limit(1)
+            )).one_or_none()
+            await session.commit()
+        for key, (_, source, _) in list(self._vital_points.items()):
+            if key[:2] == (user_id, "spo2") and source == SAMSUNG_OXYGEN_SOURCE:
+                del self._vital_points[key]
+        self._refresh_samsung_oxygen_projection(user_id, latest)
+        return ingested
+
+    def _reconcile_memory_samsung_oxygen(
+        self, user_id: UUID, revisions: dict[str, SamsungOxygenRecord]
+    ) -> int:
+        ingested = 0
+        for uid, record in sorted(revisions.items()):
+            key = (user_id, uid)
+            previous = self._memory_samsung_oxygen.get(key)
+            if previous is not None and record.revision < previous.revision:
+                continue
+            stale_points = [] if previous is None else previous.intervals
+            self._memory_samsung_oxygen[key] = record
+            for point in [*stale_points, *record.intervals]:
+                legacy_key = (user_id, "spo2", point.recorded_at)
+                legacy = self._vital_points.get(legacy_key)
+                if legacy is not None and legacy[1] == SAMSUNG_OXYGEN_SOURCE:
+                    del self._vital_points[legacy_key]
+            ingested += len(record.intervals)
+        points = self._memory_samsung_points(user_id, datetime.min.replace(tzinfo=UTC))
+        latest = max(
+            (
+                (when, value, source)
+                for (profile, metric, when), (value, source, _) in self._vital_points.items()
+                if profile == user_id and metric == "spo2"
+            ),
+            key=lambda row: row[0],
+            default=None,
+        )
+        if points and (latest is None or max(points) > latest[0]):
+            moment = max(points)
+            latest = moment, points[moment][0], SAMSUNG_OXYGEN_SOURCE
+        self._refresh_samsung_oxygen_projection(user_id, latest)
+        return ingested
+
+    def _memory_samsung_points(
+        self, user_id: UUID, since: datetime
+    ) -> dict[datetime, tuple[float, str, OxygenInterval | None]]:
+        points: dict[datetime, tuple[float, str, OxygenInterval | None]] = {}
+        for (profile, _), record in self._memory_samsung_oxygen.items():
+            if profile != user_id:
+                continue
+            for point in record.intervals:
+                if point.oxygen_interval.end < since:
+                    continue
+                existing = self._vital_points.get((user_id, "spo2", point.recorded_at))
+                if (
+                    existing is not None
+                    and existing[1] != SAMSUNG_OXYGEN_SOURCE
+                    and existing[2] is None
+                    and point.recorded_at >= since
+                ):
+                    continue
+                points[point.recorded_at] = (
+                    point.value, SAMSUNG_OXYGEN_SOURCE, point.oxygen_interval
+                )
+        return points
+
+    def _refresh_samsung_oxygen_projection(self, user_id: UUID, latest: Any) -> None:
+        key = (user_id, "spo2")
+        if latest is None:
+            self._memory_profile_vitals.pop(key, None)
+            if user_id == DEFAULT_PROFILE_ID:
+                self._projected_at.pop("spo2", None)
+                self.snapshot.watch_spo2_display = "—"
+                self.snapshot.watch_spo2_recorded_at = None
+            return
+        moment, value, source = latest
+        self._memory_profile_vitals[key] = (moment, value, source)
+        if user_id == DEFAULT_PROFILE_ID:
+            self._projected_at["spo2"] = moment
+            self.snapshot.watch_spo2_display = f"{round(value)}%"
+            self.snapshot.watch_spo2_recorded_at = moment
 
     def _note_blood_pressure(self, metric_type: str, value: float, recorded_at: datetime) -> None:
         recorded = ensure_utc(recorded_at)
@@ -2008,6 +2383,12 @@ class TelemetryRepository:
         status = remembered.get("glycemic_status")
         if status in _GLYCEMIC_STATUSES:
             snap.glycemic_status = str(status)
+        memory_days = remembered.get("meal_memory_days")
+        if memory_days is not None:
+            snap.meal_memory_days = max(0, min(90, int(memory_days)))
+        standard = remembered.get("nutrition_standard")
+        if standard in _NUTRITION_STANDARDS:
+            snap.nutrition_standard = str(standard)
 
     def _apply_memory_scale(self, snap: DashboardSnapshot, user_id: UUID) -> None:
         """Hydrates a snapshot from the in-memory weigh-in cache."""
@@ -2114,62 +2495,264 @@ class TelemetryRepository:
 
     async def load_meal_times(self, user_id: UUID, since: datetime) -> list[datetime]:
         """Meal times with a consumed portion, so a zeroed meal stops counting as postprandial."""
+        meals = await self.load_chart_meals(user_id, since)
+        return [meal.recorded_at for meal in meals]
+
+    def _stored_meal_from_row(self, row: MealModel) -> StoredMeal:
+        return StoredMeal(
+            meal_id=row.id,
+            user_id=row.user_id,
+            recorded_at=ensure_utc(row.recorded_at),
+            classification=row.classification,
+            consumed_ratio=float(row.consumed_ratio),
+            base_calories=int(row.base_calories),
+            base_carbs_g=float(row.base_carbs_g),
+            base_protein_g=float(row.base_protein_g),
+            base_fat_g=float(row.base_fat_g),
+            items_breakdown=list(row.items_breakdown or []),
+            notes=row.notes,
+            glycemic_guidance=dict(row.glycemic_guidance or {}),
+            has_image=bool(row.image_mime),
+            image_mime=row.image_mime,
+        )
+
+    async def load_chart_meals(self, user_id: UUID, since: datetime) -> list[StoredMeal]:
+        """Meals with a consumed portion, including macros and whether a photo was kept."""
         since_utc = ensure_utc(since)
-        found: set[datetime] = set()
+        found: dict[UUID, StoredMeal] = {}
         if self.db_available and self._session_factory is not None:
             try:
                 async with self._session_factory() as session:
                     rows = (
-                        await session.execute(
-                            select(MealModel.recorded_at).where(
-                                MealModel.user_id == user_id,
-                                MealModel.recorded_at >= since_utc,
-                                MealModel.consumed_ratio > 0,
+                        (
+                            await session.execute(
+                                select(MealModel)
+                                .options(defer(MealModel.image_bytes))
+                                .where(
+                                    MealModel.user_id == user_id,
+                                    MealModel.recorded_at >= since_utc,
+                                    MealModel.consumed_ratio > 0,
+                                )
                             )
                         )
-                    ).all()
-                    for (recorded_at,) in rows:
-                        found.add(ensure_utc(recorded_at))
+                        .scalars()
+                        .all()
+                    )
+                    for row in rows:
+                        found[row.id] = self._stored_meal_from_row(row)
             except Exception:
-                pass
-        if user_id == DEFAULT_PROFILE_ID:
-            for recorded_at, consumed_ratio in self._meal_ratios.items():
-                if recorded_at < since_utc:
+                try:
+                    async with self._session_factory() as session:
+                        rows = (
+                            await session.execute(
+                                select(
+                                    MealModel.id,
+                                    MealModel.user_id,
+                                    MealModel.recorded_at,
+                                    MealModel.classification,
+                                    MealModel.consumed_ratio,
+                                    MealModel.base_calories,
+                                    MealModel.base_carbs_g,
+                                    MealModel.base_protein_g,
+                                    MealModel.base_fat_g,
+                                    MealModel.items_breakdown,
+                                    MealModel.notes,
+                                    MealModel.glycemic_guidance,
+                                ).where(
+                                    MealModel.user_id == user_id,
+                                    MealModel.recorded_at >= since_utc,
+                                    MealModel.consumed_ratio > 0,
+                                )
+                            )
+                        ).all()
+                        for row in rows:
+                            found[row.id] = StoredMeal(
+                                meal_id=row.id,
+                                user_id=row.user_id,
+                                recorded_at=ensure_utc(row.recorded_at),
+                                classification=row.classification,
+                                consumed_ratio=float(row.consumed_ratio),
+                                base_calories=int(row.base_calories),
+                                base_carbs_g=float(row.base_carbs_g),
+                                base_protein_g=float(row.base_protein_g),
+                                base_fat_g=float(row.base_fat_g),
+                                items_breakdown=list(row.items_breakdown or []),
+                                notes=row.notes,
+                                glycemic_guidance=dict(row.glycemic_guidance or {}),
+                            )
+                except Exception:
+                    pass
+        if user_id == DEFAULT_PROFILE_ID or not self.db_available:
+            for meal in self._memory_meals.values():
+                if meal.user_id != user_id:
                     continue
-                if consumed_ratio > 0:
-                    found.add(recorded_at)
+                if meal.recorded_at < since_utc:
+                    continue
+                if meal.consumed_ratio > 0:
+                    found[meal.meal_id] = meal
                 else:
-                    found.discard(recorded_at)
-        return sorted(found)
+                    found.pop(meal.meal_id, None)
+        for (owner_id, recorded_at), consumed_ratio in self._meal_ratios.items():
+            if owner_id != user_id:
+                continue
+            if recorded_at < since_utc:
+                continue
+            known = any(meal.recorded_at == recorded_at for meal in found.values())
+            if consumed_ratio > 0 and not known:
+                meal_id = uuid5(NAMESPACE_URL, f"meal:{user_id}:{recorded_at.isoformat()}")
+                found[meal_id] = StoredMeal(
+                    meal_id=meal_id,
+                    user_id=user_id,
+                    recorded_at=recorded_at,
+                    classification="MANUAL",
+                    consumed_ratio=consumed_ratio,
+                    base_calories=0,
+                    base_carbs_g=0.0,
+                    base_protein_g=0.0,
+                    base_fat_g=0.0,
+                    items_breakdown=[],
+                )
+            elif consumed_ratio <= 0:
+                for meal_id, meal in list(found.items()):
+                    if meal.recorded_at == recorded_at:
+                        found.pop(meal_id, None)
+        return sorted(found.values(), key=lambda meal: meal.recorded_at)
+
+    async def load_recent_meals(self, user_id: UUID, days: int = 14) -> list[StoredMeal]:
+        """Returns saved meals for `user_id` within the last `days` days, newest first."""
+        if days <= 0:
+            return []
+        since = datetime.now(UTC) - timedelta(days=days)
+        meals = await self.load_chart_meals(user_id, since)
+        return sorted(meals, key=lambda meal: meal.recorded_at, reverse=True)
+
+    async def load_meal_by_id(self, user_id: UUID, meal_id: UUID) -> StoredMeal | None:
+        """Loads a single saved meal belonging to `user_id`."""
+        memory = self._memory_meals.get(meal_id)
+        if memory is not None and memory.user_id == user_id:
+            return memory
+        if not self.db_available or self._session_factory is None:
+            return None
+        try:
+            async with self._session_factory() as session:
+                row = (
+                    await session.execute(
+                        select(MealModel)
+                        .options(defer(MealModel.image_bytes))
+                        .where(MealModel.id == meal_id, MealModel.user_id == user_id)
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if row is None:
+                    return None
+                return self._stored_meal_from_row(row)
+        except Exception:
+            return None
+
+    async def load_meal_photo(self, meal_id: UUID) -> tuple[UUID, bytes, str] | None:
+        """Returns the owner, bytes, and MIME type for a saved meal photo."""
+        memory = self._memory_meal_images.get(meal_id)
+        meal = self._memory_meals.get(meal_id)
+        if memory is not None and meal is not None:
+            return meal.user_id, memory[0], memory[1]
+        if not self.db_available or self._session_factory is None:
+            return None
+        try:
+            async with self._session_factory() as session:
+                row = await session.get(MealModel, meal_id)
+                if row is None or not row.image_bytes:
+                    return None
+                mime = row.image_mime or "image/jpeg"
+                return row.user_id, bytes(row.image_bytes), mime
+        except Exception:
+            return None
 
     async def load_vital_samples(
         self, user_id: UUID, metric_type: str, since: datetime
     ) -> list[tuple[datetime, float]]:
+        return [
+            (recorded, value)
+            for recorded, value, _ in await self.load_sourced_vital_samples(user_id, metric_type, since)
+        ]
+
+    async def load_sourced_vital_samples(
+        self, user_id: UUID, metric_type: str, since: datetime
+    ) -> list[tuple[datetime, float, str]]:
+        return [
+            (recorded, value, source)
+            for recorded, value, source, _ in await self._load_vital_points(user_id, metric_type, since)
+        ]
+
+    async def load_oxygen_samples(
+        self, user_id: UUID, since: datetime
+    ) -> list[tuple[datetime, float, OxygenInterval | None]]:
+        return [
+            (recorded, value, interval)
+            for recorded, value, _, interval in await self._load_vital_points(user_id, "spo2", since)
+        ]
+
+    async def _load_vital_points(
+        self, user_id: UUID, metric_type: str, since: datetime
+    ) -> list[tuple[datetime, float, str, OxygenInterval | None]]:
         since_utc = ensure_utc(since)
-        merged: dict[datetime, float] = {}
+        merged = self._memory_samsung_points(user_id, since_utc) if metric_type == "spo2" else {}
+        samsung_times = set(merged)
+        load_since = since_utc - timedelta(days=1) if metric_type == "spo2" else since_utc
         if self.db_available and self._session_factory is not None:
             try:
                 async with self._session_factory() as session:
                     rows = (
                         await session.execute(
-                            select(TelemetryVitalModel.time, TelemetryVitalModel.value)
+                            select(
+                                TelemetryVitalModel.time,
+                                TelemetryVitalModel.value,
+                                TelemetryVitalModel.source,
+                                TelemetryVitalModel.oxygen_interval,
+                                TelemetryVitalModel.samsung_oxygen_uid,
+                            )
                             .where(
                                 TelemetryVitalModel.user_id == user_id,
                                 TelemetryVitalModel.metric_type == metric_type,
-                                TelemetryVitalModel.time >= since_utc,
+                                TelemetryVitalModel.time >= load_since,
                             )
                             .order_by(TelemetryVitalModel.time.asc())
                         )
                     ).all()
-                    for recorded_at, value in rows:
-                        merged[ensure_utc(recorded_at)] = float(value)
+                    for recorded_at, value, source, interval, uid in rows:
+                        recorded = ensure_utc(recorded_at)
+                        parsed = (
+                            OxygenInterval.model_validate(interval) if interval is not None else None
+                        )
+                        if recorded < since_utc and (parsed is None or parsed.end < since_utc):
+                            continue
+                        merged[recorded] = (float(value), source, parsed)
+                        if uid is not None:
+                            samsung_times.add(recorded)
             except Exception:
                 pass
-        if user_id == DEFAULT_PROFILE_ID:
-            for (metric, recorded_at), value in self._vital_points.items():
-                if metric == metric_type and recorded_at >= since_utc:
-                    merged[recorded_at] = value
-        return sorted(merged.items(), key=lambda item: item[0])
+        for (profile, metric, recorded_at), (value, source, interval) in self._vital_points.items():
+            if profile != user_id or metric != metric_type:
+                continue
+            if recorded_at < since_utc and (
+                interval is None or interval.end < since_utc
+            ):
+                continue
+            if source == SAMSUNG_OXYGEN_SOURCE and recorded_at in samsung_times:
+                continue
+            current = merged.get(recorded_at)
+            if metric_type == "steps" and current is not None and (
+                STEP_SOURCE_PRIORITY.get(source, 0) < STEP_SOURCE_PRIORITY.get(current[1], 0)
+            ):
+                continue
+            if (
+                metric_type == "spo2"
+                and current is not None
+                and interval is None
+                and (current[2] is not None or recorded_at in samsung_times)
+            ):
+                continue
+            merged[recorded_at] = (value, source, interval)
+        return [(recorded, *point) for recorded, point in sorted(merged.items())]
 
     async def load_context_samples(
         self, user_id: UUID, since: datetime
@@ -2229,35 +2812,97 @@ class TelemetryRepository:
                     merged[recorded_at] = value
         return sorted(merged.items(), key=lambda item: item[0])
 
-    async def save_meal(self, user_id: UUID, meal: MealAnalysisResult) -> None:
-        self._remember_meal(ensure_utc(meal.recorded_at), float(meal.consumed_ratio))
+    async def save_meal(
+        self,
+        user_id: UUID,
+        meal: MealAnalysisResult,
+        image_bytes: bytes | None = None,
+        image_mime: str | None = None,
+    ) -> None:
+        recorded_at = ensure_utc(meal.recorded_at)
+        self._remember_meal(user_id, recorded_at, float(meal.consumed_ratio))
+        existing = self._memory_meals.get(meal.meal_id)
+        kept_image = image_bytes is not None or (
+            existing.has_image if existing is not None else False
+        )
+        if image_bytes:
+            mime = image_mime or "image/jpeg"
+            self._memory_meal_images[meal.meal_id] = (image_bytes, mime)
+            while len(self._memory_meal_images) > 32:
+                oldest_id = next(iter(self._memory_meal_images))
+                del self._memory_meal_images[oldest_id]
+                stale = self._memory_meals.get(oldest_id)
+                if stale is not None and not self.db_available:
+                    self._memory_meals[oldest_id] = stale.model_copy(
+                        update={"has_image": False, "image_mime": None}
+                    )
+            kept_image = True
+        elif existing is not None and existing.has_image:
+            kept_image = True
+        base = meal.base_totals
+        stored = StoredMeal(
+            meal_id=meal.meal_id,
+            user_id=user_id,
+            recorded_at=recorded_at,
+            classification=meal.classification,
+            consumed_ratio=float(meal.consumed_ratio),
+            base_calories=int(base["calories"]),
+            base_carbs_g=float(base["carbs_g"]),
+            base_protein_g=float(base["protein_g"]),
+            base_fat_g=float(base["fat_g"]),
+            items_breakdown=[i.model_dump() for i in meal.items],
+            notes=meal.notes,
+            glycemic_guidance=meal.glycemic_guidance(),
+            has_image=kept_image,
+            image_mime=(
+                image_mime
+                or (existing.image_mime if existing is not None else None)
+                or ("image/jpeg" if kept_image else None)
+            ),
+        )
+        self._memory_meals[meal.meal_id] = stored
         if not self.db_available or self._session_factory is None:
             return
         try:
-            base = meal.base_totals
+            values: dict[str, Any] = {
+                "id": meal.meal_id,
+                "user_id": user_id,
+                "recorded_at": meal.recorded_at,
+                "classification": meal.classification,
+                "ai_model_used": meal.ai_model_used,
+                "base_calories": int(base["calories"]),
+                "base_carbs_g": float(base["carbs_g"]),
+                "base_protein_g": float(base["protein_g"]),
+                "base_fat_g": float(base["fat_g"]),
+                "consumed_ratio": meal.consumed_ratio,
+                "items_breakdown": [i.model_dump() for i in meal.items],
+                "notes": meal.notes,
+                "glycemic_guidance": meal.glycemic_guidance(),
+            }
+            update_fields: dict[str, Any] = {
+                "consumed_ratio": meal.consumed_ratio,
+                "items_breakdown": [i.model_dump() for i in meal.items],
+                "glycemic_guidance": meal.glycemic_guidance(),
+                "base_calories": int(base["calories"]),
+                "base_carbs_g": float(base["carbs_g"]),
+                "base_protein_g": float(base["protein_g"]),
+                "base_fat_g": float(base["fat_g"]),
+            }
+            if image_bytes:
+                values["image_bytes"] = image_bytes
+                values["image_mime"] = image_mime or "image/jpeg"
+                values["image_path"] = f"meal:{meal.meal_id}"
+                update_fields["image_bytes"] = image_bytes
+                update_fields["image_mime"] = image_mime or "image/jpeg"
+                update_fields["image_path"] = f"meal:{meal.meal_id}"
             async with self._session_factory() as session:
                 stmt = (
                     pg_insert(MealModel)
-                    .values(
-                        id=meal.meal_id,
-                        user_id=user_id,
-                        recorded_at=meal.recorded_at,
-                        classification=meal.classification,
-                        ai_model_used=meal.ai_model_used,
-                        base_calories=int(base["calories"]),
-                        base_carbs_g=float(base["carbs_g"]),
-                        base_protein_g=float(base["protein_g"]),
-                        base_fat_g=float(base["fat_g"]),
-                        consumed_ratio=meal.consumed_ratio,
-                        items_breakdown=[i.model_dump() for i in meal.items],
-                        notes=meal.notes,
-                    )
+                    .values(**values)
                     .on_conflict_do_update(
                         index_elements=["id"],
-                        set_={
-                            "consumed_ratio": meal.consumed_ratio,
-                            "items_breakdown": [i.model_dump() for i in meal.items],
-                        },
+                        set_=update_fields,
+                        where=MealModel.user_id == user_id,
                     )
                 )
                 await session.execute(stmt)
@@ -2477,9 +3122,14 @@ class TelemetryRepository:
         prev_height = self.snapshot.height_cm
         prev_birth = self.snapshot.birth_date
         prev_status = self.snapshot.glycemic_status
+        prev_memory_days = self.snapshot.meal_memory_days
+        prev_standard = self.snapshot.nutrition_standard
         self._glucose_points.clear()
         self._meal_ratios.clear()
+        self._memory_meals.clear()
+        self._memory_meal_images.clear()
         self._vital_points.clear()
+        self._memory_samsung_oxygen.clear()
         self._memory_profile_glucose.clear()
         self._memory_profile_vitals.clear()
         self._body_fat_points.clear()
@@ -2489,6 +3139,8 @@ class TelemetryRepository:
             height_cm=prev_height,
             birth_date=prev_birth,
             glycemic_status=prev_status,
+            meal_memory_days=prev_memory_days,
+            nutrition_standard=prev_standard,
         )
         counts = {
             "telemetry_glucose": 0,
@@ -2496,6 +3148,7 @@ class TelemetryRepository:
             "telemetry_scale": 0,
             "telemetry_context": 0,
             "meals": 0,
+            "samsung_oxygen_revisions": 0,
         }
         if not self.db_available or self._session_factory is None:
             return counts
@@ -2528,6 +3181,26 @@ class TelemetryRepository:
                 # 5. Meals
                 m_stmt = delete(MealModel).where(MealModel.recorded_at <= cutoff)
                 counts["meals"] = (await session.execute(m_stmt)).rowcount or 0
+
+                # 6. Drop old upsert revisions whose intervals are gone; keep tombstones
+                if source_filter is None or source_filter == SAMSUNG_OXYGEN_SOURCE:
+                    remaining_interval = (
+                        select(TelemetryVitalModel.time)
+                        .where(
+                            TelemetryVitalModel.user_id == SamsungOxygenRevisionModel.user_id,
+                            TelemetryVitalModel.samsung_oxygen_uid
+                            == SamsungOxygenRevisionModel.uid,
+                        )
+                        .exists()
+                    )
+                    r_stmt = delete(SamsungOxygenRevisionModel).where(
+                        SamsungOxygenRevisionModel.deleted.is_(False),
+                        SamsungOxygenRevisionModel.changed_at <= cutoff,
+                        ~remaining_interval,
+                    )
+                    counts["samsung_oxygen_revisions"] = (
+                        await session.execute(r_stmt)
+                    ).rowcount or 0
 
                 await session.commit()
         except Exception:

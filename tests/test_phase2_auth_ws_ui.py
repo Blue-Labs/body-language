@@ -117,6 +117,8 @@ def test_dashboard_master_layout_and_theme_semantics() -> None:
         assert 'data-theme="future-medicine"' in html
         assert 'id="global-tri-dot"' in html
         assert 'data-telemetry-id="presence-avatar-strip"' in html
+        assert 'data-user-id="' in html
+        assert 'data-presence-self="true"' in html
         assert 'class="kebab-trigger"' in html
         assert 'id="account-menu"' in html
         assert ">Account</button>" in html
@@ -139,6 +141,7 @@ def test_websocket_presence_roster_and_ping() -> None:
             assert initial_packet["event_type"] == "presence_roster"
             assert initial_packet["target_id"] == "presence-avatar-strip"
             assert initial_packet["value"][0]["display_name"] == "David"
+            assert initial_packet["value"][0]["devices"]["desktop"] == 1
             drain_snapshot(ws)
 
             # Send ping and verify targeted scalar packet response
@@ -147,3 +150,38 @@ def test_websocket_presence_roster_and_ping() -> None:
             assert pong["event_type"] == "telemetry_scalar"
             assert pong["target_id"] == "ws-connection-state"
             assert pong["value"] == "LIVE"
+
+
+def test_presence_roster_groups_same_user_desktop_and_handheld() -> None:
+    app = create_app()
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/telemetry?device=desktop") as desktop:
+            first = desktop.receive_json()
+            assert first["event_type"] == "presence_roster"
+            assert len(first["value"]) == 1
+            assert first["value"][0]["devices"] == {"desktop": 1, "handheld": 0}
+            drain_snapshot(desktop)
+            with client.websocket_connect("/ws/telemetry?device=handheld") as handheld:
+                handheld_roster = handheld.receive_json()
+                drain_snapshot(handheld)
+                updated = desktop.receive_json()
+                assert handheld_roster["event_type"] == "presence_roster"
+                assert updated["event_type"] == "presence_roster"
+                assert len(updated["value"]) == 1
+                assert updated["value"][0]["devices"] == {"desktop": 1, "handheld": 1}
+                assert updated["value"][0]["user_id"] == first["value"][0]["user_id"]
+
+
+def test_presence_roster_counts_duplicate_desktop_sessions() -> None:
+    app = create_app()
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/telemetry?device=desktop") as first:
+            roster = first.receive_json()
+            drain_snapshot(first)
+            with client.websocket_connect("/ws/telemetry?device=desktop") as second:
+                second.receive_json()
+                drain_snapshot(second)
+                updated = first.receive_json()
+                assert len(updated["value"]) == 1
+                assert updated["value"][0]["devices"] == {"desktop": 2, "handheld": 0}
+                assert roster["value"][0]["user_id"] == updated["value"][0]["user_id"]

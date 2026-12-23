@@ -168,14 +168,13 @@ class WearMainActivity : ComponentActivity() {
         if (allGranted) {
             badgeView.text = "✓ SYNC ACTIVE"
             badgeView.setTextColor(Color.parseColor("#4ADE80"))
-            val streamLabel = if (!active.isNullOrEmpty()) {
-                active.joinToString(" + ")
-            } else {
-                "steps + heart rate"
-            }
+            val streams = active.orEmpty().ifEmpty { listOf("steps", "heart rate") }
+            val streamLabel = streams.joinToString(" + ")
+                .replace("heart rate", "heart\u00a0rate")
+                .replaceFirstChar { it.titlecase() }
             detailsView.text = buildString {
-                appendLine("Copying $streamLabel")
-                appendLine("to phone")
+                appendLine("Sending to phone")
+                appendLine(streamLabel)
                 appendLine("Steps: ✓  HR: ✓  BG: ✓")
             }.trim()
             actionButton.visibility = View.GONE

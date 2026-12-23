@@ -1,6 +1,7 @@
 package org.blue_labs.bodylanguage
 
 import android.content.Context
+import java.security.MessageDigest
 import java.time.Instant
 
 internal object GatewayStore {
@@ -17,15 +18,32 @@ internal object GatewayStore {
     fun serverBase(context: Context): String =
         prefs(context).getString(SERVER, DEFAULT_SERVER) ?: DEFAULT_SERVER
 
-    fun setServerBase(context: Context, value: String) {
-        prefs(context).edit().putString(SERVER, value.trim().trimEnd('/')).apply()
-    }
-
     fun ingestToken(context: Context): String =
         prefs(context).getString(INGEST_TOKEN, "") ?: ""
 
-    fun setIngestToken(context: Context, value: String) {
-        prefs(context).edit().putString(INGEST_TOKEN, value.trim()).apply()
+    fun setSyncDestination(context: Context, base: String, token: String) {
+        prefs(context).edit().putString(SERVER, base.trim().trimEnd('/'))
+            .putString(INGEST_TOKEN, token.trim()).apply()
+    }
+
+    fun syncDestination(context: Context): SyncDestination {
+        val settings = prefs(context).all
+        return SyncDestination(settings[SERVER] as? String ?: DEFAULT_SERVER, settings[INGEST_TOKEN] as? String ?: "")
+    }
+
+    private fun samsungCheckpointKey(destination: SyncDestination): String {
+        val scope = MessageDigest.getInstance("SHA-256")
+            .digest("${destination.base}\n${destination.token}".toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        return "samsung_oxygen_checkpoint_$scope"
+    }
+
+    fun samsungOxygenCheckpoint(context: Context, destination: SyncDestination): Instant? =
+        prefs(context).getLong(samsungCheckpointKey(destination), 0L)
+            .takeIf { it > 0L }?.let(Instant::ofEpochMilli)
+
+    fun setSamsungOxygenCheckpoint(context: Context, destination: SyncDestination, time: Instant) {
+        prefs(context).edit().putLong(samsungCheckpointKey(destination), time.toEpochMilli()).apply()
     }
 
     fun cursor(context: Context, metric: String): Instant {
@@ -37,6 +55,7 @@ internal object GatewayStore {
         prefs(context).edit().putLong("cursor_$metric", at.toEpochMilli()).apply()
     }
 
+    @Synchronized
     fun watchDailySteps(context: Context): Pair<Long, Instant>? {
         val steps = prefs(context).getLong(WATCH_STEPS, -1L)
         val millis = prefs(context).getLong(WATCH_STEPS_AT, 0L)
@@ -44,11 +63,15 @@ internal object GatewayStore {
         return steps to Instant.ofEpochMilli(millis)
     }
 
-    fun setWatchDailySteps(context: Context, steps: Long, at: Instant) {
+    @Synchronized
+    fun setWatchDailySteps(context: Context, steps: Long, at: Instant): Boolean {
+        val current = watchDailySteps(context)
+        if (current != null && at < current.second) return false
         prefs(context).edit()
             .putLong(WATCH_STEPS, steps)
             .putLong(WATCH_STEPS_AT, at.toEpochMilli())
             .apply()
+        return true
     }
 
     fun watchStepDelta(context: Context): Pair<Long, Instant>? {

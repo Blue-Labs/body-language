@@ -14,6 +14,7 @@ import androidx.health.connect.client.records.Record
 import androidx.health.connect.client.records.RestingHeartRateRecord
 import androidx.health.connect.client.records.SkinTemperatureRecord
 import androidx.health.connect.client.records.StepsRecord
+import androidx.health.connect.client.records.metadata.DataOrigin
 import androidx.health.connect.client.records.metadata.Device
 import androidx.health.connect.client.request.AggregateGroupByPeriodRequest
 import androidx.health.connect.client.request.AggregateRequest
@@ -21,12 +22,14 @@ import androidx.health.connect.client.request.ReadRecordsRequest
 import androidx.health.connect.client.time.TimeRangeFilter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.time.Instant
-import java.time.LocalDateTime
+import java.time.LocalDate
 import java.time.Period
 import java.time.ZoneId
 import java.time.ZoneOffset
@@ -89,14 +92,14 @@ internal class HealthSync(private val context: Context) {
         val heart = readHeartRate(client, now)
         val resting = if (restingHrAllowed) readRestingHeartRate(client, now) else emptyList()
         points += resting
-        val spo2 = if (spo2Allowed) readSpo2(client, now) else null
-        if (spo2 != null) points += spo2
+        val oxygen = if (spo2Allowed) readSpo2(client, now) else emptyList()
+        points += oxygen
         val skin = if (skinAllowed) readSkinTemperature(client, now) else null
         if (skin != null) points += skin
         val bodyTemp = if (bodyTempAllowed) readBodyTemperature(client, now) else null
         if (bodyTemp != null) points += bodyTemp
-        val steps = readStepsToday(client, now)
-        if (steps != null) points += steps
+        val stepPoints = readStepsToday(client, now)
+        points += stepPoints
         val glucose = if (glucoseAllowed) readGlucose(client, now) else emptyList()
         points += glucose
         val bloodPressure = if (bloodPressureAllowed) readBloodPressure(client, now) else emptyList()
@@ -105,7 +108,7 @@ internal class HealthSync(private val context: Context) {
         val ingested = if (points.isEmpty()) 0 else post(points)
         val heartIngested = deliverHeartRate(heart)
         resting.lastOrNull()?.let { GatewayStore.setCursor(context, "resting_hr", it.recordedAt) }
-        if (spo2 != null) GatewayStore.setCursor(context, "spo2", spo2.recordedAt)
+        oxygen.lastOrNull()?.let { GatewayStore.setCursor(context, "spo2", it.recordedAt) }
         if (skin != null) GatewayStore.setCursor(context, "skin_temp", skin.recordedAt)
         if (bodyTemp != null) GatewayStore.setCursor(context, "body_temp", bodyTemp.recordedAt)
         glucose.lastOrNull()?.let { GatewayStore.setCursor(context, "glucose", it.recordedAt) }
@@ -115,8 +118,8 @@ internal class HealthSync(private val context: Context) {
         return SyncSummary(
             ingested = ingested + heartIngested,
             heartRateBpm = heart.points.lastOrNull()?.value?.toInt(),
-            spo2Percent = spo2?.value,
-            steps = steps?.value?.toLong(),
+            spo2Percent = oxygen.lastOrNull()?.value,
+            steps = stepPoints.maxOfOrNull { it.value.toLong() },
             skinTempC = skin?.value,
             bodyTempC = bodyTemp?.value,
             glucoseMgDl = glucose.lastOrNull()?.value?.toInt(),
@@ -277,27 +280,23 @@ internal class HealthSync(private val context: Context) {
         return sent
     }
 
-    private suspend fun readSpo2(client: HealthConnectClient, now: Instant): VitalPoint? {
+    private suspend fun readSpo2(client: HealthConnectClient, now: Instant): List<VitalPoint> {
         val since = cursorOr(now, "spo2", hours = 24)
-        val response = client.readRecords(
-            ReadRecordsRequest(
-                recordType = OxygenSaturationRecord::class,
-                timeRangeFilter = TimeRangeFilter.between(since, now),
-                ascendingOrder = false,
-                pageSize = 5,
-            ),
-        )
-        val record = response.records.maxByOrNull { it.time } ?: return null
-        if (!record.time.isAfter(since)) return null
-        val percent = spo2Percent(record.percentage.value)
-        if (percent !in 50.0..100.0) return null
-        return VitalPoint(
-            "spo2",
-            percent,
-            "%",
-            record.time,
-            source = sourceFor(record.metadata.dataOrigin.packageName, record.metadata.device?.type),
-        )
+        if (since >= now) return emptyList()
+        val points = mutableListOf<VitalPoint>()
+        val complete = readPages(client, OxygenSaturationRecord::class, since, now) { records ->
+            points += records.mapNotNull { record ->
+                val percent = spo2Percent(record.percentage.value)
+                if (record.time <= since || record.time > now || percent !in 50.0..100.0) {
+                    return@mapNotNull null
+                }
+                VitalPoint(
+                    "spo2", percent, "%", record.time,
+                    source = sourceFor(record.metadata.dataOrigin.packageName, record.metadata.device?.type),
+                )
+            }
+        }
+        return if (complete) points.sortedBy { it.recordedAt } else emptyList()
     }
 
     private suspend fun readRestingHeartRate(client: HealthConnectClient, now: Instant): List<VitalPoint> {
@@ -429,9 +428,7 @@ internal class HealthSync(private val context: Context) {
 
     suspend fun ingestWatchDailySteps(steps: Long, recordedAt: Instant) {
         if (steps <= 0L) return
-        val current = GatewayStore.watchDailySteps(context)
-        if (current != null && steps < current.first && !recordedAt.isAfter(current.second)) return
-        GatewayStore.setWatchDailySteps(context, steps, recordedAt)
+        if (!GatewayStore.setWatchDailySteps(context, steps, recordedAt)) return
         post(
             listOf(
                 VitalPoint(
@@ -439,7 +436,7 @@ internal class HealthSync(private val context: Context) {
                     value = steps.toDouble(),
                     unit = "steps",
                     recordedAt = recordedAt,
-                    source = "galaxy_watch_9",
+                    source = WATCH_DAILY,
                 ),
             ),
             history = false,
@@ -466,62 +463,55 @@ internal class HealthSync(private val context: Context) {
         post(listOf(points.last()), history = false)
     }
 
-    private suspend fun readStepsToday(client: HealthConnectClient, now: Instant): VitalPoint? {
+    private suspend fun readStepsToday(client: HealthConnectClient, now: Instant): List<VitalPoint> {
         val zone = ZoneId.systemDefault()
-        val start = now.atZone(zone).toLocalDate().atStartOfDay(zone).toInstant()
-        val candidates = mutableListOf<Pair<Long, String>>()
-        val direct = GatewayStore.watchDailySteps(context)
-        if (direct != null && direct.first > 0L && !direct.second.isBefore(start)) {
-            candidates += direct.first to "galaxy_watch_9"
-            Log.i(TAG, "steps candidate watch=${direct.first}")
+        val day = now.atZone(zone).toLocalDate()
+        val start = day.atStartOfDay(zone).toInstant()
+        val end = day.plusDays(1).atStartOfDay(zone).toInstant()
+        val samsung = samsungDailySteps(client, start, end, zone)[day]
+        val phone = if (samsung != null) {
+            VitalPoint("steps", samsung.toDouble(), "steps", now, SAMSUNG_DAILY)
+        } else {
+            val count = if (start.isBefore(now)) aggregateSteps(client, start, now) else null
+            count?.let { VitalPoint("steps", it.toDouble(), "steps", now, CONNECT_DAILY) }
         }
-        val records = mutableListOf<StepsRecord>()
-        readPages(client, StepsRecord::class, start, now) { records += it }
-        for (record in records) {
-            val device = record.metadata.device
-            Log.i(
-                TAG,
-                "steps ${record.startTime}..${record.endTime} count=${record.count} " +
-                    "device=${deviceLabel(device?.type)} model=${device?.model} " +
-                    "pkg=${record.metadata.dataOrigin.packageName}",
-            )
-        }
-        candidates += deviceStepTotals(records)
-        val aggregated = aggregateSteps(client, start, now)
-        if (aggregated != null && aggregated > 0L) {
-            candidates += aggregated to "health_connect"
-        }
-        val best = candidates.maxByOrNull { it.first }
+        val watch = GatewayStore.watchDailySteps(context)
+            ?.takeIf { (_, recordedAt) -> recordedAt >= start && recordedAt <= now }
+            ?.let { (count, recordedAt) ->
+                VitalPoint("steps", count.toDouble(), "steps", recordedAt, WATCH_DAILY)
+            }
+        val points = listOfNotNull(phone, watch)
         Log.i(
             TAG,
-            "steps today max=${best?.first} source=${best?.second} " +
-                "candidates=${candidates.joinToString { "${it.second}=${it.first}" }}",
+            "steps today=${points.maxOfOrNull { it.value.toLong() }} " +
+                points.joinToString { "${it.source}=${it.value.toLong()}" },
         )
-        if (best == null || best.first <= 0L) return null
-        val recordedAt = if (best.second == "galaxy_watch_9" && direct != null) {
-            direct.second
-        } else {
-            now.truncatedTo(ChronoUnit.SECONDS)
-        }
-        return VitalPoint(
-            metricType = "steps",
-            value = best.first.toDouble(),
-            unit = "steps",
-            recordedAt = recordedAt,
-            source = best.second,
-        )
+        return points
     }
 
-    private fun deviceStepTotals(records: List<StepsRecord>): List<Pair<Long, String>> {
-        return records
-            .groupBy { record ->
-                "${sourceFor(record.metadata.dataOrigin.packageName, record.metadata.device?.type)}|" +
-                    record.metadata.dataOrigin.packageName
+    private suspend fun samsungDailySteps(
+        client: HealthConnectClient,
+        start: Instant,
+        end: Instant,
+        zone: ZoneId,
+    ): Map<LocalDate, Long> {
+        val daily = mutableMapOf<LocalDate, StepsRecord>()
+        val complete = readPages(client, StepsRecord::class, start, end, setOf(SAMSUNG_HEALTH)) { records ->
+            for (record in records) {
+                // Samsung exports its already-merged daily total as one midnight-to-midnight
+                // record. Aggregating it alongside intraday phone samples counts steps twice.
+                val day = record.startTime.atZone(zone).toLocalDate()
+                val dayEnd = day.plusDays(1).atStartOfDay(zone).toInstant()
+                if (record.startTime < start || dayEnd > end) continue
+                if (record.startTime != day.atStartOfDay(zone).toInstant()) continue
+                if (record.endTime < dayEnd.minusMillis(1) || record.endTime > dayEnd) continue
+                val previous = daily[day]
+                if (previous == null || record.metadata.lastModifiedTime > previous.metadata.lastModifiedTime) {
+                    daily[day] = record
+                }
             }
-            .mapNotNull { (key, group) ->
-                val count = group.sumOf { it.count }
-                if (count <= 0L) null else count to key.substringBefore('|')
-            }
+        }
+        return if (complete) daily.mapValues { it.value.count } else emptyMap()
     }
 
     private fun sourceFor(packageName: String, deviceType: Int?): String {
@@ -812,26 +802,25 @@ internal class HealthSync(private val context: Context) {
         onCount: (Int) -> Unit,
     ): Int {
         val zone = ZoneId.systemDefault()
-        val endLocal = LocalDateTime.now(zone)
-        val oldest = endLocal.toLocalDate().minusYears(10)
+        val today = LocalDate.now(zone)
+        val oldest = today.minusYears(10)
         val startDate = if (!resume) {
             oldest
         } else {
             GatewayStore.historyCursor(context, "steps")?.atZone(zone)?.toLocalDate() ?: oldest
         }
         var day = startDate
-        val endDay = endLocal.toLocalDate()
+        // The live sync owns the partial day; history only imports finished days.
+        val endDay = today.minusDays(1)
         var sent = 0
         while (!day.isAfter(endDay)) {
             val chunkLast = minOf(day.plusDays(89), endDay)
             val chunkStart = day.atStartOfDay()
-            val chunkEnd = if (chunkLast == endDay) endLocal else chunkLast.plusDays(1).atStartOfDay()
+            val chunkEnd = chunkLast.plusDays(1).atStartOfDay()
             if (chunkStart.isBefore(chunkEnd)) {
                 val startInstant = chunkStart.atZone(zone).toInstant()
                 val endInstant = chunkEnd.atZone(zone).toInstant()
-                val records = mutableListOf<StepsRecord>()
-                readPages(client, StepsRecord::class, startInstant, endInstant) { records += it }
-                val recordsByDay = records.groupBy { it.startTime.atZone(zone).toLocalDate() }
+                val samsung = samsungDailySteps(client, startInstant, endInstant, zone)
                 val grouped = client.aggregateGroupByPeriod(
                     AggregateGroupByPeriodRequest(
                         metrics = setOf(StepsRecord.COUNT_TOTAL),
@@ -841,20 +830,14 @@ internal class HealthSync(private val context: Context) {
                 )
                 val aggregateByDay = grouped.mapNotNull { bucket ->
                     val count = bucket.result[StepsRecord.COUNT_TOTAL] ?: return@mapNotNull null
-                    if (count <= 0L) return@mapNotNull null
                     bucket.startTime.toLocalDate() to count
                 }.toMap()
-                val days = (recordsByDay.keys + aggregateByDay.keys).sorted()
-                val points = days.mapNotNull { day ->
-                    val deviceMax = deviceStepTotals(recordsByDay[day].orEmpty()).maxOfOrNull { it.first } ?: 0L
-                    val count = if (deviceMax > 0L) deviceMax else (aggregateByDay[day] ?: 0L)
-                    if (count <= 0L) return@mapNotNull null
-                    val stamp = if (day == endDay) {
-                        endLocal
-                    } else {
-                        day.plusDays(1).atStartOfDay().minusSeconds(1)
-                    }
-                    VitalPoint("steps", count.toDouble(), "steps", stamp.atZone(zone).toInstant())
+                val points = (samsung.keys + aggregateByDay.keys).sorted().map { date ->
+                    val samsungCount = samsung[date]
+                    val count = samsungCount ?: aggregateByDay.getValue(date)
+                    val stamp = date.plusDays(1).atStartOfDay(zone).toInstant().minusMillis(1)
+                    val source = if (samsungCount != null) SAMSUNG_DAILY else CONNECT_DAILY
+                    VitalPoint("steps", count.toDouble(), "steps", stamp, source)
                 }
                 sent += postHistory("steps", points)
                 onCount(sent)
@@ -869,6 +852,7 @@ internal class HealthSync(private val context: Context) {
         type: KClass<T>,
         start: Instant,
         end: Instant,
+        origins: Set<DataOrigin> = emptySet(),
         accept: suspend (List<T>) -> Unit,
     ): Boolean {
         var token: String? = null
@@ -878,6 +862,7 @@ internal class HealthSync(private val context: Context) {
                 ReadRecordsRequest(
                     recordType = type,
                     timeRangeFilter = TimeRangeFilter.between(start, end),
+                    dataOriginFilter = origins,
                     ascendingOrder = true,
                     pageSize = 1_000,
                     pageToken = token,
@@ -885,7 +870,8 @@ internal class HealthSync(private val context: Context) {
             )
             if (response.records.isNotEmpty()) accept(response.records)
             val next = response.pageToken
-            if (next.isNullOrEmpty() || next == token) return true
+            if (next.isNullOrEmpty()) return true
+            if (next == token) return false
             token = next
             pages += 1
         }
@@ -923,33 +909,57 @@ internal class HealthSync(private val context: Context) {
         return if (stored.isAfter(window)) stored else window
     }
 
-    private suspend fun post(points: List<VitalPoint>, history: Boolean = false): Int = withContext(Dispatchers.IO) {
-        val base = GatewayStore.serverBase(context)
+    suspend fun postSamsungOxygen(records: List<SamsungOxygenRecord>, destination: SyncDestination): Int {
+        val (code, body) = postJson(
+            destination, "/api/v1/ingest/samsung-oxygen", encodeSamsungOxygenRecords(records), history = true,
+        )
+        if (code == 404) throw SamsungOxygenRouteUnavailable()
+        if (code !in 200..299) throw IOException("Samsung oxygen upload failed (HTTP $code).")
+        val reply = JSONObject(body)
+        if (!reply.optBoolean("reconciled")) throw IOException("Server did not confirm Samsung oxygen sync.")
+        return reply.getInt("ingested_count")
+    }
+
+    suspend fun postLegacySamsungOxygen(points: List<VitalPoint>, destination: SyncDestination): Int =
+        points.distinctBy { it.recordedAt }.chunked(POST_CHUNK)
+            .sumOf { post(it, history = true, destination = destination) }
+
+    private suspend fun post(
+        points: List<VitalPoint>,
+        history: Boolean = false,
+        destination: SyncDestination = GatewayStore.syncDestination(context),
+    ): Int {
         val path = if (history) "/api/v1/ingest/s26-batch?history=true" else "/api/v1/ingest/s26-batch"
-        val connection = (URL("$base$path").openConnection() as HttpURLConnection).apply {
+        val (code, body) = postJson(destination, path, encodeVitalBatch(points, GatewayStore.SOURCE), history)
+        if (code !in 200..299) error("Server returned $code $body")
+        if (history && !Regex(""""history"\s*:\s*true""").containsMatchIn(body)) {
+            error("The server cannot store a backfill yet. Deploy this update, then try again.")
+        }
+        return Regex(""""ingested_count"\s*:\s*(\d+)""").find(body)?.groupValues?.get(1)?.toInt()
+            ?: points.size
+    }
+
+    private suspend fun postJson(
+        destination: SyncDestination, path: String, payload: String, history: Boolean,
+    ): Pair<Int, String> = withContext(Dispatchers.IO) {
+        val connection = (URL("${destination.base}$path").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 20_000
             readTimeout = if (history) 60_000 else 20_000
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
-            val ingestToken = GatewayStore.ingestToken(context)
-            if (ingestToken.isNotEmpty()) {
-                setRequestProperty("Authorization", "Bearer $ingestToken")
+            if (destination.token.isNotEmpty()) {
+                setRequestProperty("Authorization", "Bearer ${destination.token}")
             }
         }
         try {
             OutputStreamWriter(connection.outputStream).use { writer ->
-                writer.write(encodeVitalBatch(points, GatewayStore.SOURCE))
+                writer.write(payload)
             }
             val code = connection.responseCode
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
             val body = stream?.bufferedReader()?.use(BufferedReader::readText).orEmpty()
-            if (code !in 200..299) error("Server returned $code $body")
-            if (history && !Regex(""""history"\s*:\s*true""").containsMatchIn(body)) {
-                error("The server cannot store a backfill yet. Deploy this update, then try again.")
-            }
-            Regex(""""ingested_count"\s*:\s*(\d+)""").find(body)?.groupValues?.get(1)?.toInt()
-                ?: points.size
+            code to body
         } finally {
             connection.disconnect()
         }
@@ -964,6 +974,10 @@ internal class HealthSync(private val context: Context) {
         const val TAG: String = "BodyLanguage"
         const val HEART_CATCHUP: String = "heart_rate_catchup_v3"
         const val POST_CHUNK: Int = 400
+        private val SAMSUNG_HEALTH = DataOrigin("com.sec.android.app.shealth")
+        private const val SAMSUNG_DAILY = "samsung_health_daily"
+        private const val CONNECT_DAILY = "health_connect_daily"
+        private const val WATCH_DAILY = "wear_os_daily"
         val BLOOD_PRESSURE_PERMISSION: String =
             HealthPermission.getReadPermission(BloodPressureRecord::class)
         val GLUCOSE_PERMISSION: String =
@@ -989,3 +1003,5 @@ internal class HealthSync(private val context: Context) {
         )
     }
 }
+
+internal class SamsungOxygenRouteUnavailable : IOException()
